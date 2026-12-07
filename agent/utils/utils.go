@@ -68,6 +68,11 @@ const (
 	// to report the start time of a proxied request.
 	HeaderRequestStartTime = "X-Inverting-Proxy-Request-Start-Time"
 
+	// HeaderListPendingTimeout is the name of a request header used by the agent
+	// to ask the proxy how long to wait for pending requests. The proxy may still
+	// apply its own limit.
+	HeaderListPendingTimeout = "X-Inverting-Proxy-List-Pending-Timeout"
+
 	// JitterPercent sets the jitter for exponential backoff retry time
 	JitterPercent = 0.1
 
@@ -276,12 +281,23 @@ func newVMTransport(ctx context.Context, wrapped http.RoundTripper, proxyURL str
 
 // ListPendingRequests issues a single request to the proxy to ask for the IDs of pending requests.
 func ListPendingRequests(ctx context.Context, client *http.Client, proxyHost, backendID string, metricHandler *metrics.MetricHandler) ([]string, error) {
+	return ListPendingRequestsWithServerTimeout(ctx, client, proxyHost, backendID, metricHandler, 0)
+}
+
+// ListPendingRequestsWithServerTimeout is like ListPendingRequests, but a
+// positive serverTimeout also asks the proxy to wait no longer than that for
+// pending requests before it returns an empty list. A proxy that does not
+// support this ignores it and waits for its own limit.
+func ListPendingRequestsWithServerTimeout(ctx context.Context, client *http.Client, proxyHost, backendID string, metricHandler *metrics.MetricHandler, serverTimeout time.Duration) ([]string, error) {
 	proxyURL := proxyHost + PendingPath
 	proxyReq, err := http.NewRequestWithContext(ctx, http.MethodGet, proxyURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	proxyReq.Header.Add(HeaderBackendID, backendID)
+	if serverTimeout > 0 {
+		proxyReq.Header.Add(HeaderListPendingTimeout, serverTimeout.String())
+	}
 	proxyResp, err := client.Do(proxyReq)
 	if err != nil {
 		return nil, fmt.Errorf("A proxy request failed: %q", err.Error())

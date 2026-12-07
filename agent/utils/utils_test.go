@@ -130,6 +130,46 @@ func TestParseRequestFromProxyResponse(t *testing.T) {
 	}
 }
 
+func TestListPendingRequestsServerTimeout(t *testing.T) {
+	tests := []struct {
+		name          string
+		serverTimeout time.Duration
+		wantHeader    string
+	}{
+		{name: "NoServerTimeout", serverTimeout: 0, wantHeader: ""},
+		{name: "ServerTimeout", serverTimeout: 5 * time.Second, wantHeader: "5s"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotPath, gotBackendID, gotHeader string
+			proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotPath = r.URL.Path
+				gotBackendID = r.Header.Get(HeaderBackendID)
+				gotHeader = r.Header.Get(HeaderListPendingTimeout)
+				w.Write([]byte(`["request-1"]`))
+			}))
+			defer proxyServer.Close()
+
+			got, err := ListPendingRequestsWithServerTimeout(context.Background(), proxyServer.Client(), proxyServer.URL+"/", "backend", nil, tc.serverTimeout)
+			if err != nil {
+				t.Fatalf("ListPendingRequestsWithServerTimeout() failed: %v", err)
+			}
+			if diff := cmp.Diff([]string{"request-1"}, got); diff != "" {
+				t.Errorf("ListPendingRequestsWithServerTimeout() returned unexpected request IDs (-want +got):\n%s", diff)
+			}
+			if want := "/agent/pending"; gotPath != want {
+				t.Errorf("Request path = %q, want %q", gotPath, want)
+			}
+			if want := "backend"; gotBackendID != want {
+				t.Errorf("%s header = %q, want %q", HeaderBackendID, gotBackendID, want)
+			}
+			if gotHeader != tc.wantHeader {
+				t.Errorf("%s header = %q, want %q", HeaderListPendingTimeout, gotHeader, tc.wantHeader)
+			}
+		})
+	}
+}
+
 func TestReadRequestWithRetries(t *testing.T) {
 	mockFwdReq, err := http.NewRequest(http.MethodGet, "/", strings.NewReader(""))
 	if err != nil {
