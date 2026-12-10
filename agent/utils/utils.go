@@ -133,20 +133,14 @@ type ForwardedRequest struct {
 type userIDContextKey struct{}
 
 // ContextWithUserID returns a copy of ctx carrying the proxy-reported end-user
-// identity. If ctx is nil, context.Background() is used as the parent context.
+// identity. ctx must be non-nil.
 func ContextWithUserID(ctx context.Context, userID string) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	return context.WithValue(ctx, userIDContextKey{}, userID)
 }
 
 // UserIDFromContext returns the proxy-reported end-user identity stored in ctx
-// by ContextWithUserID, reporting whether a value was present.
+// by ContextWithUserID, reporting whether a value was present. ctx must be non-nil.
 func UserIDFromContext(ctx context.Context) (string, bool) {
-	if ctx == nil {
-		return "", false
-	}
 	userID, ok := ctx.Value(userIDContextKey{}).(string)
 	return userID, ok
 }

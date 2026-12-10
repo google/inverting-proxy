@@ -21,7 +21,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -42,10 +41,7 @@ import (
 )
 
 const (
-	sessionIDBytes       = 16
-	maxSessionIDAttempts = 5
-	ownerPrefixJWT       = "jwt-sub:"
-	ownerPrefixRaw       = "raw:"
+	sessionIDBytes = 16
 
 	contentTypeHeader = "Content-Type"
 	shimTemplate      = `
@@ -339,19 +335,17 @@ func generateSessionID() (string, error) {
 }
 
 func storeConnection(connections *sync.Map, conn *Connection, idGen func() (string, error)) (string, error) {
-	for attempt := 0; attempt < maxSessionIDAttempts; attempt++ {
-		sessionID, err := idGen()
-		if err != nil {
-			return "", fmt.Errorf("generating shim session ID: %v", err)
-		}
-		if sessionID == "" {
-			return "", fmt.Errorf("generated empty shim session ID")
-		}
-		if _, loaded := connections.LoadOrStore(sessionID, conn); !loaded {
-			return sessionID, nil
-		}
+	sessionID, err := idGen()
+	if err != nil {
+		return "", fmt.Errorf("generating shim session ID: %v", err)
 	}
-	return "", fmt.Errorf("exhausted %d attempts generating unique shim session ID", maxSessionIDAttempts)
+	if sessionID == "" {
+		return "", fmt.Errorf("generated empty shim session ID")
+	}
+	if _, loaded := connections.LoadOrStore(sessionID, conn); loaded {
+		return "", fmt.Errorf("shim session ID collision")
+	}
+	return sessionID, nil
 }
 
 func callerOwner(r *http.Request) string {
@@ -359,75 +353,36 @@ func callerOwner(r *http.Request) string {
 	if !ok {
 		return ""
 	}
-	return normalizeOwner(userID)
-}
-
-// normalizeOwner maps a proxy-reported user identity into one of three disjoint
-// namespaces: "" for unauthenticated requests, "jwt-sub:<sub>" for compact
-// RS256 JWS tokens (so rotating claims/signatures keep the same owner), and
-// "raw:<value>" for all other non-empty values.
-func normalizeOwner(raw string) string {
-	if raw == "" {
-		return ""
-	}
-	if sub, ok := rs256JWTSubject(raw); ok {
-		return ownerPrefixJWT + sub
-	}
-	return ownerPrefixRaw + raw
-}
-
-func rs256JWTSubject(raw string) (string, bool) {
-	// Reject CR/LF explicitly because Go's base64 decoder ignores them even in Strict mode.
-	if strings.ContainsAny(raw, "\r\n") {
-		return "", false
-	}
-	if strings.Count(raw, ".") != 2 {
-		return "", false
-	}
-	parts := strings.Split(raw, ".")
-	if parts[0] == "" || parts[1] == "" || parts[2] == "" {
-		return "", false
-	}
-	enc := base64.RawURLEncoding.Strict()
-	headerBytes, err := enc.DecodeString(parts[0])
-	if err != nil {
-		return "", false
-	}
-	payloadBytes, err := enc.DecodeString(parts[1])
-	if err != nil {
-		return "", false
-	}
-	sigBytes, err := enc.DecodeString(parts[2])
-	if err != nil || len(sigBytes) == 0 {
-		return "", false
-	}
-	var header map[string]any
-	if err := json.Unmarshal(headerBytes, &header); err != nil || header == nil {
-		return "", false
-	}
-	alg, ok := header["alg"].(string)
-	if !ok || alg != "RS256" {
-		return "", false
-	}
-	if typVal, exists := header["typ"]; exists {
-		typ, ok := typVal.(string)
-		if !ok || (typ != "" && !strings.EqualFold(typ, "JWT")) {
-			return "", false
-		}
-	}
-	var payload map[string]any
-	if err := json.Unmarshal(payloadBytes, &payload); err != nil || payload == nil {
-		return "", false
-	}
-	sub, ok := payload["sub"].(string)
-	if !ok || strings.TrimSpace(sub) == "" {
-		return "", false
-	}
-	return sub, true
+	return utils.NormalizeOwner(userID)
 }
 
 func (conn *Connection) isOwnedBy(caller string) bool {
 	return subtle.ConstantTimeCompare([]byte(conn.owner), []byte(caller)) == 1
+}
+
+func loadOwnedConn(connections *sync.Map, metricHandler *metrics.MetricHandler, w http.ResponseWriter, sessionID, caller, action string) (*Connection, bool) {
+	c, ok := connections.Load(sessionID)
+	if !ok {
+		statusCode := http.StatusBadRequest
+		http.Error(w, fmt.Sprintf("unknown shim session ID: %q", sessionID), statusCode)
+		metricHandler.WriteResponseCodeMetric(statusCode)
+		return nil, false
+	}
+	conn, ok := c.(*Connection)
+	if !ok {
+		statusCode := http.StatusInternalServerError
+		http.Error(w, "internal error reading a shim session", statusCode)
+		metricHandler.WriteResponseCodeMetric(statusCode)
+		return nil, false
+	}
+	if !conn.isOwnedBy(caller) {
+		log.Printf("Rejected unauthorized websocket shim %s request for session %q", action, sessionID)
+		statusCode := http.StatusForbidden
+		http.Error(w, "forbidden", statusCode)
+		metricHandler.WriteResponseCodeMetric(statusCode)
+		return nil, false
+	}
+	return conn, true
 }
 
 func createShimChannel(ctx context.Context, host, shimPath string, rewriteHost bool, openWebsocketWrapper func(http.Handler, *metrics.MetricHandler) http.Handler, enableWebsocketInjection bool, metricHandler *metrics.MetricHandler, timeout time.Duration) http.Handler {
@@ -459,30 +414,6 @@ func createShimChannel(ctx context.Context, host, shimPath string, rewriteHost b
 
 	mux := http.NewServeMux()
 	errorHandler := &connectionErrorHandler{}
-	loadOwnedConn := func(w http.ResponseWriter, sessionID, caller, action string) (*Connection, bool) {
-		c, ok := connections.Load(sessionID)
-		if !ok {
-			statusCode := http.StatusBadRequest
-			http.Error(w, fmt.Sprintf("unknown shim session ID: %q", sessionID), statusCode)
-			metricHandler.WriteResponseCodeMetric(statusCode)
-			return nil, false
-		}
-		conn, ok := c.(*Connection)
-		if !ok {
-			statusCode := http.StatusInternalServerError
-			http.Error(w, "internal error reading a shim session", statusCode)
-			metricHandler.WriteResponseCodeMetric(statusCode)
-			return nil, false
-		}
-		if !conn.isOwnedBy(caller) {
-			log.Printf("Rejected unauthorized websocket shim %s request for session %q", action, sessionID)
-			statusCode := http.StatusForbidden
-			http.Error(w, "forbidden", statusCode)
-			metricHandler.WriteResponseCodeMetric(statusCode)
-			return nil, false
-		}
-		return conn, true
-	}
 	openWebsocketHandler := openWebsocketWrapper(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		targetURL := *(r.URL)
 		targetURL.Scheme = "ws"
@@ -572,7 +503,7 @@ func createShimChannel(ctx context.Context, host, shimPath string, rewriteHost b
 			metricHandler.WriteResponseCodeMetric(statusCode)
 			return
 		}
-		conn, ok := loadOwnedConn(w, msg.ID, callerOwner(r), "close")
+		conn, ok := loadOwnedConn(&connections, metricHandler, w, msg.ID, callerOwner(r), "close")
 		if !ok {
 			return
 		}
@@ -602,7 +533,7 @@ func createShimChannel(ctx context.Context, host, shimPath string, rewriteHost b
 		caller := callerOwner(r)
 		conns := make([]*Connection, len(msgs))
 		for i, msg := range msgs {
-			conn, ok := loadOwnedConn(w, msg.ID, caller, "data")
+			conn, ok := loadOwnedConn(&connections, metricHandler, w, msg.ID, caller, "data")
 			if !ok {
 				return
 			}
@@ -653,7 +584,7 @@ func createShimChannel(ctx context.Context, host, shimPath string, rewriteHost b
 			metricHandler.WriteResponseCodeMetric(statusCode)
 			return
 		}
-		conn, ok := loadOwnedConn(w, msg.ID, callerOwner(r), "poll")
+		conn, ok := loadOwnedConn(&connections, metricHandler, w, msg.ID, callerOwner(r), "poll")
 		if !ok {
 			return
 		}

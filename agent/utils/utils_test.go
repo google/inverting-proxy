@@ -800,16 +800,6 @@ func TestUserIDContext(t *testing.T) {
 		t.Errorf("UserIDFromContext(Background) = (%q, %v), want (\"\", false)", got, ok)
 	}
 
-	for _, ctx := range make([]context.Context, 1) {
-		if got, ok := UserIDFromContext(ctx); ok || got != "" {
-			t.Errorf("UserIDFromContext(nil) = (%q, %v), want (\"\", false)", got, ok)
-		}
-		derived := ContextWithUserID(ctx, "alice@example.com")
-		if got, ok := UserIDFromContext(derived); !ok || got != "alice@example.com" {
-			t.Errorf("UserIDFromContext(ContextWithUserID(nil, \"alice@example.com\")) = (%q, %v), want (\"alice@example.com\", true)", got, ok)
-		}
-	}
-
 	tests := []struct {
 		name   string
 		userID string
