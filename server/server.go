@@ -37,6 +37,7 @@ import (
 	"math/rand"
 	"net"
 	"net/http"
+	"net/textproto"
 	"strings"
 	"sync"
 	"time"
@@ -261,12 +262,21 @@ func websocketShimResponseHandlerPoll(resp *http.Response, ws *wsSessionHelper) 
 func (p *proxy) handleFrontendRequest(w http.ResponseWriter, r *http.Request, ws *wsSessionHelper) error {
 	id := p.newID()
 	log.Printf("Received new frontend request %q", id)
-	// Filter out hop-by-hop headers from the request
+	// Strip client-nominated Connection hop-by-hop headers before deleting
+	// standard hop-by-hop headers, client-supplied X-Inverting-Proxy-User-ID,
+	// and chunked request trailers.
+	for _, f := range r.Header.Values("Connection") {
+		for _, sf := range strings.Split(f, ",") {
+			r.Header.Del(textproto.TrimString(sf))
+		}
+	}
 	for name := range r.Header {
 		if isHopByHopHeader(name) {
 			r.Header.Del(name)
 		}
 	}
+	r.Header.Del(utils.HeaderUserID)
+	r.Trailer = nil
 	pending := newPendingRequest(r)
 	p.Lock()
 	p.requests[id] = pending
@@ -372,10 +382,23 @@ func (p *proxy) handleWebsocketRequest(w http.ResponseWriter, r *http.Request) e
 		return fmt.Errorf("failed to create a new open request: %v", err)
 	}
 
-	for k, v := range r.Header {
-		if !isHopByHopHeader(k) {
-			req.Header.Set(k, strings.Join(v, ", "))
+	connHopHeaders := make(map[string]struct{})
+	for _, f := range r.Header.Values("Connection") {
+		for _, sf := range strings.Split(f, ",") {
+			if name := textproto.TrimString(sf); name != "" {
+				connHopHeaders[http.CanonicalHeaderKey(name)] = struct{}{}
+			}
 		}
+	}
+	for k, v := range r.Header {
+		canonical := http.CanonicalHeaderKey(k)
+		if isHopByHopHeader(k) || canonical == http.CanonicalHeaderKey(utils.HeaderUserID) {
+			continue
+		}
+		if _, isConnHop := connHopHeaders[canonical]; isConnHop {
+			continue
+		}
+		req.Header.Set(k, strings.Join(v, ", "))
 	}
 	req.Header.Set("Origin", "") // to avoid CORS errors
 

@@ -36,6 +36,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httputil"
+	"net/textproto"
 	"net/url"
 	runtimedebug "runtime/debug"
 	"strings"
@@ -148,6 +149,38 @@ func hostProxy(ctx context.Context, host, shimPath string, injectShimCode, force
 	return banner.Proxy(ctx, h, *injectBanner, *bannerHeight, *favIconURL, metricHandler)
 }
 
+// sanitizeClientHeaders strips client-nominated Connection hop-by-hop headers
+// (preserving Connection: Upgrade when Upgrade is present, and preserving TE
+// so ReverseProxy can retain TE: trailers), client-supplied
+// X-Inverting-Proxy-User-ID headers, and chunked request trailers so later
+// proxy hops cannot strip or inject the forwarded user ID header.
+func sanitizeClientHeaders(req *http.Request) {
+	keepUpgrade := false
+	for _, f := range req.Header.Values("Connection") {
+		for _, sf := range strings.Split(f, ",") {
+			sf = textproto.TrimString(sf)
+			if sf == "" {
+				continue
+			}
+			if strings.EqualFold(sf, "upgrade") {
+				keepUpgrade = true
+				continue
+			}
+			if strings.EqualFold(sf, "te") {
+				continue
+			}
+			req.Header.Del(sf)
+		}
+	}
+	req.Header.Del("Connection")
+	if keepUpgrade && req.Header.Get("Upgrade") != "" {
+		req.Header.Set("Connection", "Upgrade")
+	}
+	req.Header.Del(utils.HeaderUserID)
+	req.Header.Del("Trailer")
+	req.Trailer = nil
+}
+
 // forwardRequest forwards the given request from the proxy to
 // the backend server and reports the response back to the proxy.
 func forwardRequest(client *http.Client, hostProxy http.Handler, request *utils.ForwardedRequest) error {
@@ -155,8 +188,9 @@ func forwardRequest(client *http.Client, hostProxy http.Handler, request *utils.
 	if *debug {
 		log.Printf("Request %s: %s %s %v\n", request.RequestID, request.Contents.Method, request.Contents.Host, request.Contents.ContentLength)
 	}
+	sanitizeClientHeaders(httpRequest)
 	if *forwardUserID {
-		httpRequest.Header.Add(utils.HeaderUserID, request.User)
+		httpRequest.Header.Set(utils.HeaderUserID, request.User)
 	}
 	if *stripCredentials {
 		httpRequest.Header.Del(headerAuthorization)
