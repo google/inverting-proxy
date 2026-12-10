@@ -150,7 +150,7 @@ func hostProxy(ctx context.Context, host, shimPath string, injectShimCode, force
 // forwardRequest forwards the given request from the proxy to
 // the backend server and reports the response back to the proxy.
 func forwardRequest(client *http.Client, hostProxy http.Handler, request *utils.ForwardedRequest) error {
-	httpRequest := request.Contents
+	httpRequest := request.Contents.WithContext(utils.ContextWithUserID(request.Contents.Context(), request.User))
 	if *debug {
 		log.Printf("Request %s: %s %s %v\n", request.RequestID, request.Contents.Method, request.Contents.Host, request.Contents.ContentLength)
 	}
@@ -160,7 +160,7 @@ func forwardRequest(client *http.Client, hostProxy http.Handler, request *utils.
 	if *stripCredentials {
 		httpRequest.Header.Del(headerAuthorization)
 	}
-	responseForwarder, err := utils.NewResponseForwarder(client, *proxy, request.BackendID, request.RequestID, request.Contents, metricHandler)
+	responseForwarder, err := utils.NewResponseForwarder(client, *proxy, request.BackendID, request.RequestID, httpRequest, metricHandler)
 	if err != nil {
 		return fmt.Errorf("failed to create the response forwarder: %v", err)
 	}

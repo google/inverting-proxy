@@ -130,6 +130,27 @@ type ForwardedRequest struct {
 	Contents *http.Request
 }
 
+type userIDContextKey struct{}
+
+// ContextWithUserID returns a copy of ctx carrying the proxy-reported end-user
+// identity. If ctx is nil, context.Background() is used as the parent context.
+func ContextWithUserID(ctx context.Context, userID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, userIDContextKey{}, userID)
+}
+
+// UserIDFromContext returns the proxy-reported end-user identity stored in ctx
+// by ContextWithUserID, reporting whether a value was present.
+func UserIDFromContext(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	userID, ok := ctx.Value(userIDContextKey{}).(string)
+	return userID, ok
+}
+
 // RequestCallback defines how the caller of `ReadRequest` uses the request that was read.
 //
 // This is done as a callback so that the caller of `ReadRequest` does not have to remember

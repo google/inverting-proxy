@@ -794,3 +794,46 @@ func TestHasVMServiceAccount(t *testing.T) {
 		}
 	})
 }
+
+func TestUserIDContext(t *testing.T) {
+	if got, ok := UserIDFromContext(context.Background()); ok || got != "" {
+		t.Errorf("UserIDFromContext(Background) = (%q, %v), want (\"\", false)", got, ok)
+	}
+
+	for _, ctx := range make([]context.Context, 1) {
+		if got, ok := UserIDFromContext(ctx); ok || got != "" {
+			t.Errorf("UserIDFromContext(nil) = (%q, %v), want (\"\", false)", got, ok)
+		}
+		derived := ContextWithUserID(ctx, "alice@example.com")
+		if got, ok := UserIDFromContext(derived); !ok || got != "alice@example.com" {
+			t.Errorf("UserIDFromContext(ContextWithUserID(nil, \"alice@example.com\")) = (%q, %v), want (\"alice@example.com\", true)", got, ok)
+		}
+	}
+
+	tests := []struct {
+		name   string
+		userID string
+	}{
+		{name: "empty_string", userID: ""},
+		{name: "email", userID: "alice@example.com"},
+		{name: "whitespace", userID: "   "},
+	}
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := ContextWithUserID(context.Background(), tc.userID)
+			if got, ok := UserIDFromContext(ctx); !ok || got != tc.userID {
+				t.Errorf("UserIDFromContext(ContextWithUserID(bg, %q)) = (%q, %v), want (%q, true)", tc.userID, got, ok, tc.userID)
+			}
+		})
+	}
+
+	base := ContextWithUserID(context.Background(), "alice@example.com")
+	overridden := ContextWithUserID(base, "bob@example.com")
+	if got, ok := UserIDFromContext(overridden); !ok || got != "bob@example.com" {
+		t.Errorf("UserIDFromContext(overridden) = (%q, %v), want (\"bob@example.com\", true)", got, ok)
+	}
+	if got, ok := UserIDFromContext(base); !ok || got != "alice@example.com" {
+		t.Errorf("UserIDFromContext(base) = (%q, %v), want (\"alice@example.com\", true)", got, ok)
+	}
+}
