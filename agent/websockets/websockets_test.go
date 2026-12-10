@@ -535,8 +535,6 @@ func TestConnectionCloseNormalHandshakeAndErrCallback(t *testing.T) {
 	if err := conn.SendClientMessage("queued-before-close", false, nil); err != nil {
 		t.Fatalf("SendClientMessage failed: %v", err)
 	}
-	// Close twice immediately to verify idempotency and flushing of the queued message.
-	conn.Close()
 	conn.Close()
 
 	select {
@@ -582,6 +580,53 @@ func TestConnectionCloseNormalHandshakeAndErrCallback(t *testing.T) {
 	defer cbMu.Unlock()
 	if len(cbErrs) != 1 || cbErrs[0] != nil {
 		t.Errorf("errCallback invocations = %v, want single nil invocation", cbErrs)
+	}
+}
+
+func TestConnectionCloseIsIdempotent(t *testing.T) {
+	wsURL, cleanup := startCloseTestWebsocketServer(t, func(conn *websocket.Conn) {
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
+	defer cleanup()
+
+	var (
+		cbMu   sync.Mutex
+		cbErrs []error
+	)
+	cbDone := make(chan struct{})
+	var cbOnce sync.Once
+	conn, err := NewConnection(context.Background(), wsURL, http.Header{}, func(err error) {
+		cbMu.Lock()
+		cbErrs = append(cbErrs, err)
+		cbMu.Unlock()
+		cbOnce.Do(func() { close(cbDone) })
+	})
+	if err != nil {
+		t.Fatalf("NewConnection failed: %v", err)
+	}
+
+	conn.Close()
+	conn.Close()
+
+	select {
+	case <-conn.done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Connection done channel to close")
+	}
+	select {
+	case <-cbDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for errCallback on repeated Close")
+	}
+
+	cbMu.Lock()
+	defer cbMu.Unlock()
+	if len(cbErrs) != 1 || cbErrs[0] != nil {
+		t.Errorf("errCallback invocations after repeated Close = %v, want single nil invocation", cbErrs)
 	}
 }
 

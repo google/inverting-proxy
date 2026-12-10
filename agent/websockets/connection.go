@@ -282,26 +282,26 @@ func (conn *Connection) SendClientMessage(msg interface{}, injectionEnabled bool
 			Data: []byte(textMsg),
 		}
 	} else if blobMsg, ok := msg.([]interface{}); ok && len(blobMsg) == 1 {
-		if blobText, ok := blobMsg[0].(string); ok {
-			if conn.protocolVersion == 0 {
-				clientMessage = &message{
-					Type: websocket.BinaryMessage,
-					Data: []byte(blobText),
-				}
-			} else {
-				data, err := base64.StdEncoding.DecodeString(blobText)
-				if err != nil {
-					log.Printf("unexpected websocket-shim message format: %+v\n", msg)
-					return fmt.Errorf("unexpected websocket-shim message format: %+v", msg)
-				}
-				clientMessage = &message{
-					Type: websocket.BinaryMessage,
-					Data: data,
-				}
-			}
-		} else {
+		blobText, ok := blobMsg[0].(string)
+		if !ok {
 			log.Printf("unexpected websocket-shim message type: %T\n", blobMsg[0])
 			return fmt.Errorf("unexpected websocket-shim message type: %T", blobMsg[0])
+		}
+		if conn.protocolVersion == 0 {
+			clientMessage = &message{
+				Type: websocket.BinaryMessage,
+				Data: []byte(blobText),
+			}
+		} else {
+			data, err := base64.StdEncoding.DecodeString(blobText)
+			if err != nil {
+				log.Printf("unexpected websocket-shim message format: %+v\n", msg)
+				return fmt.Errorf("unexpected websocket-shim message format: %+v", msg)
+			}
+			clientMessage = &message{
+				Type: websocket.BinaryMessage,
+				Data: data,
+			}
 		}
 	} else {
 		log.Printf("unexpected websocket-shim message type: %+v\n", msg)
