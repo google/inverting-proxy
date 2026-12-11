@@ -378,45 +378,95 @@ func (conn *Connection) Subprotocol() string {
 	return conn.subprotocol
 }
 
-// asciiLower converts ASCII uppercase bytes ('A'-'Z') to lowercase without Unicode case folding
-// (for example, leaving U+212A Kelvin sign and U+017F long s unchanged).
-func asciiLower(s string) string {
-	hasUpper := false
-	for i := 0; i < len(s); i++ {
-		if s[i] >= 'A' && s[i] <= 'Z' {
-			hasUpper = true
-			break
-		}
-	}
-	if !hasUpper {
-		return s
-	}
-	b := make([]byte, len(s))
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		b[i] = c
-	}
-	return string(b)
-}
+const (
+	reservedInjectedHeaderPrefix = "x-inverting-proxy-"
+	headerAuthorizationLower     = "authorization"
+	headerCookieLower            = "cookie"
+)
 
-func isAlwaysStrippedInjectedHeader(lowerKey string) bool {
-	return strings.HasPrefix(lowerKey, "x-inverting-proxy-")
+func isReservedInjectedHeader(lowerKey string) bool {
+	return strings.HasPrefix(lowerKey, reservedInjectedHeaderPrefix)
 }
 
 func isOverwriteInjectedHeader(lowerKey string) bool {
-	return isAlwaysStrippedInjectedHeader(lowerKey) || lowerKey == "authorization" || lowerKey == "cookie"
+	return isReservedInjectedHeader(lowerKey) || lowerKey == headerAuthorizationLower || lowerKey == headerCookieLower
 }
 
-// injectWebsocketMessage injects HTTP headers into a JSON websocket message at injectionPath.
-// Proxy-reserved headers (X-Inverting-Proxy-*) are always stripped from the message body even when
-// absent from injectionValues, and proxy-asserted headers (X-Inverting-Proxy-*, Authorization,
-// Cookie) overwrite any ASCII case-variants in the message body. Other headers (such as
-// Content-Type or Content-Length) preserve existing inner-request values across ASCII case
-// variants so outer /data transport headers do not clobber inner multiplexed request headers.
-// Returns a pointer to a new message when modified, or msg unchanged when no changes are needed.
+func stripReservedHeaders(headers map[string]any) bool {
+	modified := false
+	for key := range headers {
+		if isReservedInjectedHeader(strings.ToLower(key)) {
+			delete(headers, key)
+			modified = true
+		}
+	}
+	return modified
+}
+
+func deduplicateInjectionHeaders(injectionValues map[string]string) ([]string, map[string]string) {
+	rawKeys := make([]string, 0, len(injectionValues))
+	for k := range injectionValues {
+		rawKeys = append(rawKeys, k)
+	}
+	sort.Strings(rawKeys)
+
+	chosenByLower := make(map[string]string, len(rawKeys))
+	orderedLower := make([]string, 0, len(rawKeys))
+	for _, k := range rawKeys {
+		lk := strings.ToLower(k)
+		prev, exists := chosenByLower[lk]
+		if !exists {
+			chosenByLower[lk] = k
+			orderedLower = append(orderedLower, lk)
+			continue
+		}
+		if http.CanonicalHeaderKey(k) == k && http.CanonicalHeaderKey(prev) != prev {
+			chosenByLower[lk] = k
+		}
+	}
+	return orderedLower, chosenByLower
+}
+
+func deleteHeadersCaseInsensitive(headers map[string]any, lowerTarget string) {
+	for existingKey := range headers {
+		if strings.ToLower(existingKey) == lowerTarget {
+			delete(headers, existingKey)
+		}
+	}
+}
+
+func applyInjectedHeaders(headers map[string]any, injectionValues map[string]string) bool {
+	if len(injectionValues) == 0 {
+		return false
+	}
+	orderedLower, chosenByLower := deduplicateInjectionHeaders(injectionValues)
+	existingLower := make(map[string]bool, len(headers))
+	for existingKey := range headers {
+		existingLower[strings.ToLower(existingKey)] = true
+	}
+
+	modified := false
+	for _, lk := range orderedLower {
+		key := chosenByLower[lk]
+		value := injectionValues[key]
+		if isOverwriteInjectedHeader(lk) {
+			deleteHeadersCaseInsensitive(headers, lk)
+			headers[key] = value
+			existingLower[lk] = true
+			modified = true
+			continue
+		}
+		if !existingLower[lk] {
+			headers[key] = value
+			existingLower[lk] = true
+			modified = true
+		}
+	}
+	return modified
+}
+
+// injectWebsocketMessage injects values into a JSON websocket message at injectionPath.
+// Returns a pointer to a new copy of the struct when modified, or msg unchanged.
 func injectWebsocketMessage(msg *message, injectionPath []string, injectionValues map[string]string) (*message, error) {
 	if msg == nil {
 		return nil, errors.New("unexpected nil message")
@@ -438,68 +488,9 @@ func injectWebsocketMessage(msg *message, injectionPath []string, injectionValue
 		currJSONComponent = next
 	}
 
-	modified := false
-	// Always remove proxy-reserved headers from the message body, even when injectionValues is
-	// empty or omits them.
-	for existingKey := range currJSONComponent {
-		if isAlwaysStrippedInjectedHeader(asciiLower(existingKey)) {
-			delete(currJSONComponent, existingKey)
-			modified = true
-		}
-	}
-
-	if len(injectionValues) > 0 {
-		// Sort and deduplicate injection keys case-insensitively (preferring canonical MIME keys)
-		// so output is deterministic if a caller passes duplicate case variants.
-		rawKeys := make([]string, 0, len(injectionValues))
-		for k := range injectionValues {
-			rawKeys = append(rawKeys, k)
-		}
-		sort.Strings(rawKeys)
-
-		chosenByLower := make(map[string]string, len(rawKeys))
-		orderedLower := make([]string, 0, len(rawKeys))
-		for _, k := range rawKeys {
-			lk := asciiLower(k)
-			prev, exists := chosenByLower[lk]
-			if !exists {
-				chosenByLower[lk] = k
-				orderedLower = append(orderedLower, lk)
-				continue
-			}
-			if http.CanonicalHeaderKey(k) == k && http.CanonicalHeaderKey(prev) != prev {
-				chosenByLower[lk] = k
-			}
-		}
-
-		existingLower := make(map[string]bool, len(currJSONComponent))
-		for existingKey := range currJSONComponent {
-			existingLower[asciiLower(existingKey)] = true
-		}
-
-		for _, lk := range orderedLower {
-			key := chosenByLower[lk]
-			value := injectionValues[key]
-			if isOverwriteInjectedHeader(lk) {
-				for existingKey := range currJSONComponent {
-					if asciiLower(existingKey) == lk {
-						delete(currJSONComponent, existingKey)
-					}
-				}
-				currJSONComponent[key] = value
-				existingLower[lk] = true
-				modified = true
-				continue
-			}
-			if !existingLower[lk] {
-				currJSONComponent[key] = value
-				existingLower[lk] = true
-				modified = true
-			}
-		}
-	}
-
-	if !modified {
+	stripped := stripReservedHeaders(currJSONComponent)
+	applied := applyInjectedHeaders(currJSONComponent, injectionValues)
+	if !stripped && !applied {
 		return msg, nil
 	}
 

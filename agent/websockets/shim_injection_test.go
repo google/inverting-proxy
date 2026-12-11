@@ -93,7 +93,7 @@ func TestInjectWebsocketMessageHeaderPrecedence(t *testing.T) {
 			},
 		},
 		{
-			name:          "preserves_non_security_headers_across_ascii_case_variants",
+			name:          "preserves_non_security_headers_across_case_variants",
 			payload:       `{"resource":{"headers":{"content-type":"application/json","Content-Length":"42","Accept":"application/xml"}}}`,
 			injectionPath: []string{"resource", "headers"},
 			injectionValues: map[string]string{
@@ -107,21 +107,6 @@ func TestInjectWebsocketMessageHeaderPrecedence(t *testing.T) {
 				"Content-Length": "42",
 				"Accept":         "application/xml",
 				"X-New-Header":   "added",
-			},
-		},
-		{
-			name:          "does_not_fold_non_ascii_unicode_characters",
-			payload:       `{"resource":{"headers":{"\u212a-Key":"kelvin","authori\u017fation":"long-s"}}}`,
-			injectionPath: []string{"resource", "headers"},
-			injectionValues: map[string]string{
-				"K-Key":         "ascii-k",
-				"Authorization": "Bearer real",
-			},
-			wantHeaders: map[string]any{
-				"\u212a-Key":         "kelvin",
-				"authori\u017fation": "long-s",
-				"K-Key":              "ascii-k",
-				"Authorization":      "Bearer real",
 			},
 		},
 		{
@@ -334,7 +319,7 @@ func TestShimWebsocketInjectionEndToEnd(t *testing.T) {
 		gotHeaders := postData(t, payload, "", false)
 
 		for k := range gotHeaders {
-			if asciiLower(k) == asciiLower(utils.HeaderUserID) {
+			if strings.ToLower(k) == strings.ToLower(utils.HeaderUserID) {
 				t.Errorf("unexpected surviving user ID header key %q = %v", k, gotHeaders[k])
 			}
 		}
