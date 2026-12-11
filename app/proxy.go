@@ -36,6 +36,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/inverting-proxy/agent/utils"
 	"github.com/google/inverting-proxy/app/cache"
 	"github.com/google/inverting-proxy/app/store"
 	"github.com/google/inverting-proxy/app/types"
@@ -223,7 +224,7 @@ func requestHandler(ctx context.Context, s types.Store, w http.ResponseWriter, r
 		http.Error(w, errorMsg, http.StatusNotFound)
 		return
 	}
-	w.Header().Add(HeaderUserID, request.User)
+	w.Header().Set(HeaderUserID, request.User)
 
 	startTimeText := request.StartTime.Format(time.RFC3339Nano)
 	w.Header().Add(HeaderRequestStartTime, startTimeText)
@@ -330,6 +331,8 @@ func proxyHandler(ctx context.Context, s types.Store, requestID string, w http.R
 			return
 		}
 	}
+
+	utils.SanitizeClientHeaders(r)
 
 	// Note that App Engine has a safety limit on request sizes of 32MB
 	// (see https://cloud.google.com/appengine/quotas#Requests), so

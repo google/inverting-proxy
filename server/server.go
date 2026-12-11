@@ -261,10 +261,10 @@ func websocketShimResponseHandlerPoll(resp *http.Response, ws *wsSessionHelper) 
 func (p *proxy) handleFrontendRequest(w http.ResponseWriter, r *http.Request, ws *wsSessionHelper) error {
 	id := p.newID()
 	log.Printf("Received new frontend request %q", id)
-	// Filter out hop-by-hop headers from the request
+	utils.SanitizeClientHeaders(r)
 	for name := range r.Header {
 		if isHopByHopHeader(name) {
-			r.Header.Del(name)
+			delete(r.Header, name)
 		}
 	}
 	pending := newPendingRequest(r)
@@ -363,6 +363,28 @@ func newShimRequest(host string, endpoint string, body []byte) (*http.Request, e
 	return req, nil
 }
 
+// copyWebsocketOpenHeaders copies client headers from src to dst for the
+// websocket shim open request, omitting hop-by-hop headers,
+// Connection-nominated headers, and client-supplied user ID headers.
+func copyWebsocketOpenHeaders(dst, src http.Header) {
+	connHopHeaders := make(map[string]struct{})
+	for _, name := range utils.ConnectionNominatedHeaders(src) {
+		connHopHeaders[strings.ToLower(name)] = struct{}{}
+	}
+	userIDLower := strings.ToLower(utils.HeaderUserID)
+	for k, v := range src {
+		lower := strings.ToLower(k)
+		if isHopByHopHeader(k) || lower == userIDLower {
+			continue
+		}
+		if _, isConnHop := connHopHeaders[lower]; isConnHop {
+			continue
+		}
+		dst.Set(k, strings.Join(v, ", "))
+	}
+	dst.Set(utils.HeaderOrigin, "") // to avoid CORS errors
+}
+
 func (p *proxy) handleWebsocketRequest(w http.ResponseWriter, r *http.Request) error {
 	ws := newWsSessionHelper()
 
@@ -372,12 +394,7 @@ func (p *proxy) handleWebsocketRequest(w http.ResponseWriter, r *http.Request) e
 		return fmt.Errorf("failed to create a new open request: %v", err)
 	}
 
-	for k, v := range r.Header {
-		if !isHopByHopHeader(k) {
-			req.Header.Set(k, strings.Join(v, ", "))
-		}
-	}
-	req.Header.Set("Origin", "") // to avoid CORS errors
+	copyWebsocketOpenHeaders(req.Header, r.Header)
 
 	err = p.handleFrontendRequest(nil, req, ws)
 	if err != nil {
