@@ -39,6 +39,7 @@ import (
 	"net/url"
 	runtimedebug "runtime/debug"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang/groupcache/lru"
@@ -58,6 +59,21 @@ const (
 	requestCacheLimit   = 1000
 	emailScope          = "email"
 	headerAuthorization = "Authorization"
+
+	// statusServerTimeout limits how long the local status server takes to read
+	// a request and to write its response, and how long it keeps an idle
+	// connection open.
+	statusServerTimeout = 5 * time.Second
+
+	// healthStalenessTimeoutFactor is how many --proxy-timeout intervals may pass
+	// since the last successful poll before /healthz reports unhealthy.
+	healthStalenessTimeoutFactor = 3
+
+	// initialPollServerTimeout is how long the agent asks the proxy server to
+	// wait for pending requests before the first poll succeeds. It is short so
+	// that /healthz can report healthy soon after startup, even if there are no
+	// pending requests.
+	initialPollServerTimeout = 5 * time.Second
 )
 
 var (
@@ -97,9 +113,12 @@ var (
 	monitoringResourceType   = flag.String("monitoring-resource-type", "gce_instance", "The monitoring resource type. Eg: gce_instance")
 	monitoringResourceLabels = flag.String("monitoring-resource-labels", "", "Comma separated key value pairs specifying the resource labels. Eg: 'instance-id=12345678901234,instance-zone=us-west1-a")
 	gracefulShutdownTimeout  = flag.Duration("graceful-shutdown-timeout", 0, "Timeout for graceful shutdown. Enabled only if greater than 0.")
+	statusAddress            = flag.String("status-address", "", "Local address (host:port) on which to serve /healthz status requests reflecting ListPendingRequests polling health. Disabled when empty.")
 
-	sessionLRU    *sessions.Cache
-	metricHandler *metrics.MetricHandler
+	sessionLRU          *sessions.Cache
+	metricHandler       *metrics.MetricHandler
+	lastSuccessUnixNano atomic.Int64
+	isStopping          atomic.Bool
 )
 
 func hostProxy(ctx context.Context, host, shimPath string, injectShimCode, forceHTTP2 bool) (http.Handler, error) {
@@ -231,6 +250,16 @@ func processOneRequest(client *http.Client, hostProxy http.Handler, backendID st
 func pollForNewRequests(pollingCtx context.Context, client *http.Client, hostProxy http.Handler, backendID string) {
 	previouslySeenRequests := lru.New(requestCacheLimit)
 
+	// When the status server is enabled, polls ask the proxy server for a short
+	// wait until one succeeds, so that /healthz does not stay unhealthy for the
+	// server's full wait on an instance with no traffic. Skip this when
+	// --proxy-timeout is not longer than initialPollServerTimeout, so the header
+	// cannot ask a proxy to wait past the client's own timeout.
+	var serverTimeout time.Duration
+	if *statusAddress != "" && initialPollServerTimeout < *proxyTimeout {
+		serverTimeout = initialPollServerTimeout
+	}
+
 	var retryCount uint
 	for {
 		select {
@@ -239,13 +268,15 @@ func pollForNewRequests(pollingCtx context.Context, client *http.Client, hostPro
 			return
 		default:
 			listRequestsCtx, cancel := context.WithTimeout(pollingCtx, *proxyTimeout)
-			requests, err := utils.ListPendingRequests(listRequestsCtx, client, *proxy, backendID, metricHandler)
+			requests, err := utils.ListPendingRequestsWithServerTimeout(listRequestsCtx, client, *proxy, backendID, metricHandler, serverTimeout)
 			cancel()
 			if err != nil {
 				log.Printf("Failed to read pending requests: %q\n", err.Error())
 				time.Sleep(utils.ExponentialBackoffDuration(retryCount))
 				retryCount++
 			} else {
+				lastSuccessUnixNano.Store(time.Now().UnixNano())
+				serverTimeout = 0
 				retryCount = 0
 				for _, requestID := range requests {
 					if _, ok := previouslySeenRequests.Get(requestID); !ok {
@@ -327,6 +358,76 @@ func runHealthChecks() {
 	}
 }
 
+// isAgentHealthy reports whether the agent has completed at least one
+// successful ListPendingRequests poll of the proxy server within maxStaleness
+// and is not shutting down. It does not reflect per-request read/forward
+// errors or backend server health.
+func isAgentHealthy(now time.Time, maxStaleness time.Duration) bool {
+	if isStopping.Load() || maxStaleness <= 0 {
+		return false
+	}
+	lastSuccess := lastSuccessUnixNano.Load()
+	if lastSuccess <= 0 {
+		return false
+	}
+	return now.Sub(time.Unix(0, lastSuccess)) <= maxStaleness
+}
+
+func newStatusMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+			return
+		}
+		if isAgentHealthy(time.Now(), healthStalenessTimeoutFactor*(*proxyTimeout)) {
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("ok"))
+			return
+		}
+		http.Error(w, "proxy agent is unhealthy", http.StatusServiceUnavailable)
+	})
+	return mux
+}
+
+// newStatusServer returns the local HTTP server for /healthz. Every phase of a
+// connection has a deadline, so that a client cannot hold sockets and goroutines
+// in the proxy agent process indefinitely.
+func newStatusServer() *http.Server {
+	return &http.Server{
+		Handler:           newStatusMux(),
+		ReadHeaderTimeout: statusServerTimeout,
+		ReadTimeout:       statusServerTimeout,
+		WriteTimeout:      statusServerTimeout,
+		IdleTimeout:       statusServerTimeout,
+	}
+}
+
+// startStatusServer starts the local HTTP server for /healthz in the background.
+// It returns an error if the listener cannot be created; serving errors after
+// startup are logged. It never terminates the proxy agent process.
+func startStatusServer(ctx context.Context, addr string) (net.Addr, error) {
+	if addr == "" {
+		return nil, nil
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	srv := newStatusServer()
+	// In production ctx is context.Background(); this goroutine closes the listener when tests cancel ctx.
+	go func() {
+		<-ctx.Done()
+		srv.Close()
+	}()
+	go func() {
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			log.Printf("Status server on %q failed: %v\n", addr, err)
+		}
+	}()
+	return ln.Addr(), nil
+}
+
 // runAdapter sets up the HTTP client for the agent to use (including OAuth credentials),
 // and then does the actual work of forwarding requests and responses.
 func runAdapter(ctx context.Context, requestPollingCtx context.Context) error {
@@ -377,6 +478,10 @@ func main() {
 		log.Printf("Unable to create metric handler: %v", err)
 	}
 
+	if _, err := startStatusServer(ctx, *statusAddress); err != nil {
+		log.Printf("Unable to start status server on %q: %v\n", *statusAddress, err)
+	}
+
 	waitForHealthy()
 	go runHealthChecks()
 
@@ -390,6 +495,7 @@ func main() {
 
 	osShutdownSignalCh := utils.ShutdownSignalChan()
 	<-osShutdownSignalCh
+	isStopping.Store(true)
 
 	if *gracefulShutdownTimeout > 0 {
 		requestPollingCancel()
