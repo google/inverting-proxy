@@ -37,6 +37,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httputil"
 	"net/url"
+	runtimedebug "runtime/debug"
 	"strings"
 	"time"
 
@@ -164,7 +165,18 @@ func forwardRequest(client *http.Client, hostProxy http.Handler, request *utils.
 	if err != nil {
 		return fmt.Errorf("failed to create the response forwarder: %v", err)
 	}
+	panicked := true
+	defer func() {
+		if panicked {
+			// Ensure the streaming pipes and background proxy POST complete instead of leaking
+			// goroutines if hostProxy.ServeHTTP panics. WriteHeader is a no-op if headers were
+			// already sent.
+			responseForwarder.WriteHeader(http.StatusInternalServerError)
+			_ = responseForwarder.Close()
+		}
+	}()
 	hostProxy.ServeHTTP(responseForwarder, httpRequest)
+	panicked = false
 	if *debug {
 		log.Printf("Backend latency for request %s: %s\n", request.RequestID, time.Since(request.StartTime).String())
 	}
@@ -192,6 +204,15 @@ func healthCheck() error {
 
 // processOneRequest reads a single request from the proxy and forwards it to the backend server.
 func processOneRequest(client *http.Client, hostProxy http.Handler, backendID string, requestID string) {
+	defer func() {
+		if r := recover(); r != nil {
+			if r == http.ErrAbortHandler {
+				log.Printf("Aborted request: [%s]\n", requestID)
+				return
+			}
+			log.Printf("Recovered from panic forwarding request [%s]: %v\n%s", requestID, r, runtimedebug.Stack())
+		}
+	}()
 	requestForwarder := func(client *http.Client, request *utils.ForwardedRequest) error {
 		if err := forwardRequest(client, hostProxy, request); err != nil {
 			log.Printf("Failure forwarding a request: [%s] %q\n", requestID, err.Error())

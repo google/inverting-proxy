@@ -23,12 +23,15 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
+
+const closeFlushTimeout = time.Second
 
 var websocketShimInjectedHeadersPath = []string{"resource", "headers"}
 
@@ -59,6 +62,8 @@ func (m *message) Serialize(version int) interface{} {
 type Connection struct {
 	done             func() <-chan struct{}
 	cancel           context.CancelFunc
+	closeCh          chan struct{}
+	closeOnce        sync.Once
 	clientMessages   chan *message
 	serverMessages   chan *message
 	protocolVersion  int
@@ -122,7 +127,17 @@ func NewConnection(ctx context.Context, targetURL string, header http.Header, er
 
 	// Since we are using a channel to pull messages from the connection, we will also use one to
 	// push messages. That way our handling of reads and writes are consistent.
+	//
+	// clientMessages is intentionally never closed so concurrent SendClientMessage callers cannot
+	// panic with send-on-closed-channel when Close races with them. Shutdown is signalled through
+	// closeCh (closed once by Close) and ctx.Done().
 	clientMessages := make(chan *message, 10)
+	closeCh := make(chan struct{})
+	reportErr := func(err error) {
+		if errCallback != nil {
+			errCallback(err)
+		}
+	}
 
 	go func() {
 		defer close(serverMessages)
@@ -134,53 +149,111 @@ func NewConnection(ctx context.Context, targetURL string, header http.Header, er
 			default:
 				msgType, msgBytes, err := serverConn.ReadMessage()
 				if err != nil {
-					errCallback(fmt.Errorf("failed to read a websocket message from the server: %v", err))
+					select {
+					case <-closeCh:
+					case <-ctx.Done():
+					default:
+						reportErr(fmt.Errorf("failed to read a websocket message from the server: %v", err))
+					}
 					// Errors from the server connection are terminal; once an error is returned
 					// no subsequent calls will succeed.
 					return
 				}
-				serverMessages <- &message{
+				select {
+				case <-ctx.Done():
+					return
+				case serverMessages <- &message{
 					Type: msgType,
 					Data: msgBytes,
+				}:
 				}
 			}
 		}
 	}()
 	go func() {
 		defer cancel()
+		writeClientMsg := func(clientMsg *message) bool {
+			if clientMsg == nil {
+				return true
+			}
+			if err := serverConn.WriteMessage(clientMsg.Type, clientMsg.Data); err != nil {
+				select {
+				case <-ctx.Done():
+				default:
+					reportErr(fmt.Errorf("failed to forward websocket data to the server: %v", err))
+				}
+				// Errors writing to the server connection are terminal; once an error is returned
+				// no subsequent calls will succeed.
+				return false
+			}
+			return true
+		}
 		for {
+			if ctx.Err() != nil {
+				return
+			}
 			select {
 			case <-ctx.Done():
 				return
-			case clientMsg, ok := <-clientMessages:
-				if !ok {
-					// The Connection object was explicitly closed. We record that by passing `nil` to
-					// the error callback.
-					errCallback(nil)
-					return
+			case <-closeCh:
+				// Drain up to cap(clientMessages) already-buffered client messages before sending
+				// the normal closure frame. Bounding iterations prevents concurrent senders from
+				// starving connection shutdown.
+			drain:
+				for i := 0; i < cap(clientMessages); i++ {
+					if ctx.Err() != nil {
+						return
+					}
+					select {
+					case clientMsg := <-clientMessages:
+						if !writeClientMsg(clientMsg) {
+							return
+						}
+					default:
+						break drain
+					}
 				}
-				if clientMsg == nil {
-					continue
-				}
-				if err := serverConn.WriteMessage(clientMsg.Type, clientMsg.Data); err != nil {
-					errCallback(fmt.Errorf("failed to forward websocket data to the server: %v", err))
-					// Errors writing to the server connection are terminal; once an error is returned
-					// no subsequent calls will succeed.
+				// Best-effort close frame; ignore errors such as ErrCloseSent or a half-closed socket.
+				_ = serverConn.WriteControl(
+					websocket.CloseMessage,
+					websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
+					time.Now().Add(closeFlushTimeout),
+				)
+				// The Connection object was explicitly closed. We record that by passing `nil` to
+				// the error callback.
+				reportErr(nil)
+				return
+			case clientMsg := <-clientMessages:
+				if !writeClientMsg(clientMsg) {
 					return
 				}
 			}
 		}
 	}()
 	go func() {
-		<-ctx.Done()
+		select {
+		case <-ctx.Done():
+		case <-closeCh:
+			// Wait briefly for the writer goroutine to drain queued messages and emit the
+			// CloseNormalClosure control frame. If a write stalls, cancel the context so closing
+			// serverConn interrupts both reader and writer promptly.
+			timer := time.NewTimer(closeFlushTimeout)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+			case <-timer.C:
+				cancel()
+			}
+		}
 		// closing the serverConn. This will cause serverConn.ReadMessage to stop.
-		if err := serverConn.Close(); err != nil {
-			errCallback(fmt.Errorf("failure closing a server websocket connection: %v", err))
+		if err := serverConn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			reportErr(fmt.Errorf("failure closing a server websocket connection: %v", err))
 		}
 	}()
 	return &Connection{
 		done:             ctx.Done,
 		cancel:           cancel,
+		closeCh:          closeCh,
 		clientMessages:   clientMessages,
 		serverMessages:   serverMessages,
 		subprotocol:      serverConn.Subprotocol(),
@@ -189,13 +262,13 @@ func NewConnection(ctx context.Context, targetURL string, header http.Header, er
 }
 
 // Close closes the websocket client connection.
+//
+// Close is idempotent, non-blocking, and safe to call concurrently with itself
+// and SendClientMessage.
 func (conn *Connection) Close() {
-	conn.clientMessages <- &message{
-		websocket.CloseMessage,
-		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
-	}
-	// Closing the writing routine.
-	close(conn.clientMessages)
+	conn.closeOnce.Do(func() {
+		close(conn.closeCh)
+	})
 }
 
 // SendClientMessage sends the given message to the websocket server.
@@ -210,22 +283,25 @@ func (conn *Connection) SendClientMessage(msg interface{}, injectionEnabled bool
 			Data: []byte(textMsg),
 		}
 	} else if blobMsg, ok := msg.([]interface{}); ok && len(blobMsg) == 1 {
-		if blobText, ok := blobMsg[0].(string); ok {
-			if conn.protocolVersion == 0 {
-				clientMessage = &message{
-					Type: websocket.BinaryMessage,
-					Data: []byte(blobText),
-				}
-			} else {
-				data, err := base64.StdEncoding.DecodeString(blobText)
-				if err != nil {
-					log.Printf("unexpected websocket-shim message format: %+v\n", msg)
-					return fmt.Errorf("unexpected websocket-shim message format: %+v", msg)
-				}
-				clientMessage = &message{
-					Type: websocket.BinaryMessage,
-					Data: data,
-				}
+		blobText, ok := blobMsg[0].(string)
+		if !ok {
+			log.Printf("unexpected websocket-shim message type: %T\n", blobMsg[0])
+			return fmt.Errorf("unexpected websocket-shim message type: %T", blobMsg[0])
+		}
+		if conn.protocolVersion == 0 {
+			clientMessage = &message{
+				Type: websocket.BinaryMessage,
+				Data: []byte(blobText),
+			}
+		} else {
+			data, err := base64.StdEncoding.DecodeString(blobText)
+			if err != nil {
+				log.Printf("unexpected websocket-shim message format: %+v\n", msg)
+				return fmt.Errorf("unexpected websocket-shim message format: %+v", msg)
+			}
+			clientMessage = &message{
+				Type: websocket.BinaryMessage,
+				Data: data,
 			}
 		}
 	} else {
@@ -240,11 +316,21 @@ func (conn *Connection) SendClientMessage(msg interface{}, injectionEnabled bool
 			clientMessage = injectedMsg
 		}
 	}
+	// Pre-check done and closeCh non-blockingly so a call made after Close() returns
+	// an error deterministically even when clientMessages still has buffer capacity.
 	select {
 	case <-conn.done():
 		return fmt.Errorf("attempt to send a client message on a closed websocket connection")
+	case <-conn.closeCh:
+		return fmt.Errorf("attempt to send a client message on a closed websocket connection")
 	default:
-		conn.clientMessages <- clientMessage
+	}
+	select {
+	case <-conn.done():
+		return fmt.Errorf("attempt to send a client message on a closed websocket connection")
+	case <-conn.closeCh:
+		return fmt.Errorf("attempt to send a client message on a closed websocket connection")
+	case conn.clientMessages <- clientMessage:
 	}
 	return nil
 }
@@ -259,6 +345,8 @@ func (conn *Connection) ReadServerMessages(readTimeout time.Duration) ([]interfa
 	conn.updateActivity()
 	defer conn.updateActivity()
 	var msgs []interface{}
+	timer := time.NewTimer(readTimeout)
+	defer timer.Stop()
 	select {
 	case serverMsg, ok := <-conn.serverMessages:
 		if !ok {
@@ -278,7 +366,7 @@ func (conn *Connection) ReadServerMessages(readTimeout time.Duration) ([]interfa
 				return msgs, nil
 			}
 		}
-	case <-time.After(readTimeout):
+	case <-timer.C:
 		return nil, nil
 	}
 }
