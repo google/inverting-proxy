@@ -25,6 +25,8 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -376,36 +378,120 @@ func (conn *Connection) Subprotocol() string {
 	return conn.subprotocol
 }
 
-// injectWebsocketMessage injects a shim header value into a single websocket message in-place.
-// Returns a pointer to a new copy of the struct on success.
+const (
+	reservedInjectedHeaderPrefix = "x-inverting-proxy-"
+	headerAuthorizationLower     = "authorization"
+	headerCookieLower            = "cookie"
+)
+
+func isReservedInjectedHeader(lowerKey string) bool {
+	return strings.HasPrefix(lowerKey, reservedInjectedHeaderPrefix)
+}
+
+func isOverwriteInjectedHeader(lowerKey string) bool {
+	return isReservedInjectedHeader(lowerKey) || lowerKey == headerAuthorizationLower || lowerKey == headerCookieLower
+}
+
+func stripReservedHeaders(headers map[string]any) bool {
+	modified := false
+	for key := range headers {
+		if isReservedInjectedHeader(strings.ToLower(key)) {
+			delete(headers, key)
+			modified = true
+		}
+	}
+	return modified
+}
+
+func deduplicateInjectionHeaders(injectionValues map[string]string) ([]string, map[string]string) {
+	rawKeys := make([]string, 0, len(injectionValues))
+	for k := range injectionValues {
+		rawKeys = append(rawKeys, k)
+	}
+	sort.Strings(rawKeys)
+
+	chosenByLower := make(map[string]string, len(rawKeys))
+	orderedLower := make([]string, 0, len(rawKeys))
+	for _, k := range rawKeys {
+		lk := strings.ToLower(k)
+		prev, exists := chosenByLower[lk]
+		if !exists {
+			chosenByLower[lk] = k
+			orderedLower = append(orderedLower, lk)
+			continue
+		}
+		if http.CanonicalHeaderKey(k) == k && http.CanonicalHeaderKey(prev) != prev {
+			chosenByLower[lk] = k
+		}
+	}
+	return orderedLower, chosenByLower
+}
+
+func deleteHeadersCaseInsensitive(headers map[string]any, lowerTarget string) {
+	for existingKey := range headers {
+		if strings.ToLower(existingKey) == lowerTarget {
+			delete(headers, existingKey)
+		}
+	}
+}
+
+func applyInjectedHeaders(headers map[string]any, injectionValues map[string]string) bool {
+	if len(injectionValues) == 0 {
+		return false
+	}
+	orderedLower, chosenByLower := deduplicateInjectionHeaders(injectionValues)
+	existingLower := make(map[string]bool, len(headers))
+	for existingKey := range headers {
+		existingLower[strings.ToLower(existingKey)] = true
+	}
+
+	modified := false
+	for _, lk := range orderedLower {
+		key := chosenByLower[lk]
+		value := injectionValues[key]
+		if isOverwriteInjectedHeader(lk) {
+			deleteHeadersCaseInsensitive(headers, lk)
+			headers[key] = value
+			existingLower[lk] = true
+			modified = true
+			continue
+		}
+		if !existingLower[lk] {
+			headers[key] = value
+			existingLower[lk] = true
+			modified = true
+		}
+	}
+	return modified
+}
+
+// injectWebsocketMessage injects values into a JSON websocket message at injectionPath.
+// Returns a pointer to a new copy of the struct when modified, or msg unchanged.
 func injectWebsocketMessage(msg *message, injectionPath []string, injectionValues map[string]string) (*message, error) {
 	if msg == nil {
 		return nil, errors.New("unexpected nil message")
 	}
-	if injectionValues == nil || len(injectionValues) == 0 {
-		return msg, nil
-	}
 	// Deserialize the websocket message into a JSON object.
-	var origJSONComponent map[string]interface{}
-	err := json.Unmarshal(msg.Data, &origJSONComponent)
-	if err != nil {
+	var origJSONComponent map[string]any
+	if err := json.Unmarshal(msg.Data, &origJSONComponent); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal as json message: %v", err)
 	}
-	var currJSONComponent map[string]interface{}
-	var ok bool
-	currJSONComponent = origJSONComponent
+	if origJSONComponent == nil {
+		return nil, fmt.Errorf("failed to inject value due to unexpected message json format")
+	}
+	currJSONComponent := origJSONComponent
 	for _, pathComponent := range injectionPath {
-		currJSONComponent, ok = currJSONComponent[pathComponent].(map[string]interface{})
-		if !ok {
+		next, ok := currJSONComponent[pathComponent].(map[string]any)
+		if !ok || next == nil {
 			return nil, fmt.Errorf("failed to inject value due to unexpected message json format")
 		}
+		currJSONComponent = next
 	}
 
-	// Inject the header values into the specified key. Do not overwrite existing header values.
-	for key, value := range injectionValues {
-		if _, ok := currJSONComponent[key]; !ok {
-			currJSONComponent[key] = value
-		}
+	stripped := stripReservedHeaders(currJSONComponent)
+	applied := applyInjectedHeaders(currJSONComponent, injectionValues)
+	if !stripped && !applied {
+		return msg, nil
 	}
 
 	// Reserialize the websocket message.
