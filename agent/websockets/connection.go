@@ -23,12 +23,17 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
+
+const closeFlushTimeout = time.Second
 
 var websocketShimInjectedHeadersPath = []string{"resource", "headers"}
 
@@ -59,10 +64,13 @@ func (m *message) Serialize(version int) interface{} {
 type Connection struct {
 	done             func() <-chan struct{}
 	cancel           context.CancelFunc
+	closeCh          chan struct{}
+	closeOnce        sync.Once
 	clientMessages   chan *message
 	serverMessages   chan *message
 	protocolVersion  int
 	subprotocol      string
+	owner            string
 	mu               sync.Mutex
 	lastActivityTime time.Time
 }
@@ -121,7 +129,17 @@ func NewConnection(ctx context.Context, targetURL string, header http.Header, er
 
 	// Since we are using a channel to pull messages from the connection, we will also use one to
 	// push messages. That way our handling of reads and writes are consistent.
+	//
+	// clientMessages is intentionally never closed so concurrent SendClientMessage callers cannot
+	// panic with send-on-closed-channel when Close races with them. Shutdown is signalled through
+	// closeCh (closed once by Close) and ctx.Done().
 	clientMessages := make(chan *message, 10)
+	closeCh := make(chan struct{})
+	reportErr := func(err error) {
+		if errCallback != nil {
+			errCallback(err)
+		}
+	}
 
 	go func() {
 		defer close(serverMessages)
@@ -133,53 +151,111 @@ func NewConnection(ctx context.Context, targetURL string, header http.Header, er
 			default:
 				msgType, msgBytes, err := serverConn.ReadMessage()
 				if err != nil {
-					errCallback(fmt.Errorf("failed to read a websocket message from the server: %v", err))
+					select {
+					case <-closeCh:
+					case <-ctx.Done():
+					default:
+						reportErr(fmt.Errorf("failed to read a websocket message from the server: %v", err))
+					}
 					// Errors from the server connection are terminal; once an error is returned
 					// no subsequent calls will succeed.
 					return
 				}
-				serverMessages <- &message{
+				select {
+				case <-ctx.Done():
+					return
+				case serverMessages <- &message{
 					Type: msgType,
 					Data: msgBytes,
+				}:
 				}
 			}
 		}
 	}()
 	go func() {
 		defer cancel()
+		writeClientMsg := func(clientMsg *message) bool {
+			if clientMsg == nil {
+				return true
+			}
+			if err := serverConn.WriteMessage(clientMsg.Type, clientMsg.Data); err != nil {
+				select {
+				case <-ctx.Done():
+				default:
+					reportErr(fmt.Errorf("failed to forward websocket data to the server: %v", err))
+				}
+				// Errors writing to the server connection are terminal; once an error is returned
+				// no subsequent calls will succeed.
+				return false
+			}
+			return true
+		}
 		for {
+			if ctx.Err() != nil {
+				return
+			}
 			select {
 			case <-ctx.Done():
 				return
-			case clientMsg, ok := <-clientMessages:
-				if !ok {
-					// The Connection object was explicitly closed. We record that by passing `nil` to
-					// the error callback.
-					errCallback(nil)
-					return
+			case <-closeCh:
+				// Drain up to cap(clientMessages) already-buffered client messages before sending
+				// the normal closure frame. Bounding iterations prevents concurrent senders from
+				// starving connection shutdown.
+			drain:
+				for i := 0; i < cap(clientMessages); i++ {
+					if ctx.Err() != nil {
+						return
+					}
+					select {
+					case clientMsg := <-clientMessages:
+						if !writeClientMsg(clientMsg) {
+							return
+						}
+					default:
+						break drain
+					}
 				}
-				if clientMsg == nil {
-					continue
-				}
-				if err := serverConn.WriteMessage(clientMsg.Type, clientMsg.Data); err != nil {
-					errCallback(fmt.Errorf("failed to forward websocket data to the server: %v", err))
-					// Errors writing to the server connection are terminal; once an error is returned
-					// no subsequent calls will succeed.
+				// Best-effort close frame; ignore errors such as ErrCloseSent or a half-closed socket.
+				_ = serverConn.WriteControl(
+					websocket.CloseMessage,
+					websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
+					time.Now().Add(closeFlushTimeout),
+				)
+				// The Connection object was explicitly closed. We record that by passing `nil` to
+				// the error callback.
+				reportErr(nil)
+				return
+			case clientMsg := <-clientMessages:
+				if !writeClientMsg(clientMsg) {
 					return
 				}
 			}
 		}
 	}()
 	go func() {
-		<-ctx.Done()
+		select {
+		case <-ctx.Done():
+		case <-closeCh:
+			// Wait briefly for the writer goroutine to drain queued messages and emit the
+			// CloseNormalClosure control frame. If a write stalls, cancel the context so closing
+			// serverConn interrupts both reader and writer promptly.
+			timer := time.NewTimer(closeFlushTimeout)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+			case <-timer.C:
+				cancel()
+			}
+		}
 		// closing the serverConn. This will cause serverConn.ReadMessage to stop.
-		if err := serverConn.Close(); err != nil {
-			errCallback(fmt.Errorf("failure closing a server websocket connection: %v", err))
+		if err := serverConn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			reportErr(fmt.Errorf("failure closing a server websocket connection: %v", err))
 		}
 	}()
 	return &Connection{
 		done:             ctx.Done,
 		cancel:           cancel,
+		closeCh:          closeCh,
 		clientMessages:   clientMessages,
 		serverMessages:   serverMessages,
 		subprotocol:      serverConn.Subprotocol(),
@@ -188,13 +264,13 @@ func NewConnection(ctx context.Context, targetURL string, header http.Header, er
 }
 
 // Close closes the websocket client connection.
+//
+// Close is idempotent, non-blocking, and safe to call concurrently with itself
+// and SendClientMessage.
 func (conn *Connection) Close() {
-	conn.clientMessages <- &message{
-		websocket.CloseMessage,
-		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
-	}
-	// Closing the writing routine.
-	close(conn.clientMessages)
+	conn.closeOnce.Do(func() {
+		close(conn.closeCh)
+	})
 }
 
 // SendClientMessage sends the given message to the websocket server.
@@ -209,22 +285,25 @@ func (conn *Connection) SendClientMessage(msg interface{}, injectionEnabled bool
 			Data: []byte(textMsg),
 		}
 	} else if blobMsg, ok := msg.([]interface{}); ok && len(blobMsg) == 1 {
-		if blobText, ok := blobMsg[0].(string); ok {
-			if conn.protocolVersion == 0 {
-				clientMessage = &message{
-					Type: websocket.BinaryMessage,
-					Data: []byte(blobText),
-				}
-			} else {
-				data, err := base64.StdEncoding.DecodeString(blobText)
-				if err != nil {
-					log.Printf("unexpected websocket-shim message format: %+v\n", msg)
-					return fmt.Errorf("unexpected websocket-shim message format: %+v", msg)
-				}
-				clientMessage = &message{
-					Type: websocket.BinaryMessage,
-					Data: data,
-				}
+		blobText, ok := blobMsg[0].(string)
+		if !ok {
+			log.Printf("unexpected websocket-shim message type: %T\n", blobMsg[0])
+			return fmt.Errorf("unexpected websocket-shim message type: %T", blobMsg[0])
+		}
+		if conn.protocolVersion == 0 {
+			clientMessage = &message{
+				Type: websocket.BinaryMessage,
+				Data: []byte(blobText),
+			}
+		} else {
+			data, err := base64.StdEncoding.DecodeString(blobText)
+			if err != nil {
+				log.Printf("unexpected websocket-shim message format: %+v\n", msg)
+				return fmt.Errorf("unexpected websocket-shim message format: %+v", msg)
+			}
+			clientMessage = &message{
+				Type: websocket.BinaryMessage,
+				Data: data,
 			}
 		}
 	} else {
@@ -239,11 +318,21 @@ func (conn *Connection) SendClientMessage(msg interface{}, injectionEnabled bool
 			clientMessage = injectedMsg
 		}
 	}
+	// Pre-check done and closeCh non-blockingly so a call made after Close() returns
+	// an error deterministically even when clientMessages still has buffer capacity.
 	select {
 	case <-conn.done():
 		return fmt.Errorf("attempt to send a client message on a closed websocket connection")
+	case <-conn.closeCh:
+		return fmt.Errorf("attempt to send a client message on a closed websocket connection")
 	default:
-		conn.clientMessages <- clientMessage
+	}
+	select {
+	case <-conn.done():
+		return fmt.Errorf("attempt to send a client message on a closed websocket connection")
+	case <-conn.closeCh:
+		return fmt.Errorf("attempt to send a client message on a closed websocket connection")
+	case conn.clientMessages <- clientMessage:
 	}
 	return nil
 }
@@ -258,6 +347,8 @@ func (conn *Connection) ReadServerMessages(readTimeout time.Duration) ([]interfa
 	conn.updateActivity()
 	defer conn.updateActivity()
 	var msgs []interface{}
+	timer := time.NewTimer(readTimeout)
+	defer timer.Stop()
 	select {
 	case serverMsg, ok := <-conn.serverMessages:
 		if !ok {
@@ -277,7 +368,7 @@ func (conn *Connection) ReadServerMessages(readTimeout time.Duration) ([]interfa
 				return msgs, nil
 			}
 		}
-	case <-time.After(readTimeout):
+	case <-timer.C:
 		return nil, nil
 	}
 }
@@ -287,36 +378,120 @@ func (conn *Connection) Subprotocol() string {
 	return conn.subprotocol
 }
 
-// injectWebsocketMessage injects a shim header value into a single websocket message in-place.
-// Returns a pointer to a new copy of the struct on success.
+const (
+	reservedInjectedHeaderPrefix = "x-inverting-proxy-"
+	headerAuthorizationLower     = "authorization"
+	headerCookieLower            = "cookie"
+)
+
+func isReservedInjectedHeader(lowerKey string) bool {
+	return strings.HasPrefix(lowerKey, reservedInjectedHeaderPrefix)
+}
+
+func isOverwriteInjectedHeader(lowerKey string) bool {
+	return isReservedInjectedHeader(lowerKey) || lowerKey == headerAuthorizationLower || lowerKey == headerCookieLower
+}
+
+func stripReservedHeaders(headers map[string]any) bool {
+	modified := false
+	for key := range headers {
+		if isReservedInjectedHeader(strings.ToLower(key)) {
+			delete(headers, key)
+			modified = true
+		}
+	}
+	return modified
+}
+
+func deduplicateInjectionHeaders(injectionValues map[string]string) ([]string, map[string]string) {
+	rawKeys := make([]string, 0, len(injectionValues))
+	for k := range injectionValues {
+		rawKeys = append(rawKeys, k)
+	}
+	sort.Strings(rawKeys)
+
+	chosenByLower := make(map[string]string, len(rawKeys))
+	orderedLower := make([]string, 0, len(rawKeys))
+	for _, k := range rawKeys {
+		lk := strings.ToLower(k)
+		prev, exists := chosenByLower[lk]
+		if !exists {
+			chosenByLower[lk] = k
+			orderedLower = append(orderedLower, lk)
+			continue
+		}
+		if http.CanonicalHeaderKey(k) == k && http.CanonicalHeaderKey(prev) != prev {
+			chosenByLower[lk] = k
+		}
+	}
+	return orderedLower, chosenByLower
+}
+
+func deleteHeadersCaseInsensitive(headers map[string]any, lowerTarget string) {
+	for existingKey := range headers {
+		if strings.ToLower(existingKey) == lowerTarget {
+			delete(headers, existingKey)
+		}
+	}
+}
+
+func applyInjectedHeaders(headers map[string]any, injectionValues map[string]string) bool {
+	if len(injectionValues) == 0 {
+		return false
+	}
+	orderedLower, chosenByLower := deduplicateInjectionHeaders(injectionValues)
+	existingLower := make(map[string]bool, len(headers))
+	for existingKey := range headers {
+		existingLower[strings.ToLower(existingKey)] = true
+	}
+
+	modified := false
+	for _, lk := range orderedLower {
+		key := chosenByLower[lk]
+		value := injectionValues[key]
+		if isOverwriteInjectedHeader(lk) {
+			deleteHeadersCaseInsensitive(headers, lk)
+			headers[key] = value
+			existingLower[lk] = true
+			modified = true
+			continue
+		}
+		if !existingLower[lk] {
+			headers[key] = value
+			existingLower[lk] = true
+			modified = true
+		}
+	}
+	return modified
+}
+
+// injectWebsocketMessage injects values into a JSON websocket message at injectionPath.
+// Returns a pointer to a new copy of the struct when modified, or msg unchanged.
 func injectWebsocketMessage(msg *message, injectionPath []string, injectionValues map[string]string) (*message, error) {
 	if msg == nil {
 		return nil, errors.New("unexpected nil message")
 	}
-	if injectionValues == nil || len(injectionValues) == 0 {
-		return msg, nil
-	}
 	// Deserialize the websocket message into a JSON object.
-	var origJSONComponent map[string]interface{}
-	err := json.Unmarshal(msg.Data, &origJSONComponent)
-	if err != nil {
+	var origJSONComponent map[string]any
+	if err := json.Unmarshal(msg.Data, &origJSONComponent); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal as json message: %v", err)
 	}
-	var currJSONComponent map[string]interface{}
-	var ok bool
-	currJSONComponent = origJSONComponent
+	if origJSONComponent == nil {
+		return nil, fmt.Errorf("failed to inject value due to unexpected message json format")
+	}
+	currJSONComponent := origJSONComponent
 	for _, pathComponent := range injectionPath {
-		currJSONComponent, ok = currJSONComponent[pathComponent].(map[string]interface{})
-		if !ok {
+		next, ok := currJSONComponent[pathComponent].(map[string]any)
+		if !ok || next == nil {
 			return nil, fmt.Errorf("failed to inject value due to unexpected message json format")
 		}
+		currJSONComponent = next
 	}
 
-	// Inject the header values into the specified key. Do not overwrite existing header values.
-	for key, value := range injectionValues {
-		if _, ok := currJSONComponent[key]; !ok {
-			currJSONComponent[key] = value
-		}
+	stripped := stripReservedHeaders(currJSONComponent)
+	applied := applyInjectedHeaders(currJSONComponent, injectionValues)
+	if !stripped && !applied {
+		return msg, nil
 	}
 
 	// Reserialize the websocket message.

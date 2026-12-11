@@ -36,6 +36,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/inverting-proxy/agent/utils"
 	"github.com/google/inverting-proxy/app/cache"
 	"github.com/google/inverting-proxy/app/store"
 	"github.com/google/inverting-proxy/app/types"
@@ -210,7 +211,7 @@ func requestHandler(ctx context.Context, s types.Store, w http.ResponseWriter, r
 	requestID := r.Header.Get(HeaderRequestID)
 	if requestID == "" {
 		errorMsg := "No request ID specified"
-		log.Printf(errorMsg)
+		log.Print(errorMsg)
 		http.Error(w, errorMsg, http.StatusBadRequest)
 		return
 	}
@@ -219,11 +220,11 @@ func requestHandler(ctx context.Context, s types.Store, w http.ResponseWriter, r
 	request, err := s.ReadRequest(ctx, backendID, requestID)
 	if err != nil {
 		errorMsg := fmt.Sprintf("Failed to read the request for %q: %q", requestID, err.Error())
-		log.Printf(errorMsg)
+		log.Print(errorMsg)
 		http.Error(w, errorMsg, http.StatusNotFound)
 		return
 	}
-	w.Header().Add(HeaderUserID, request.User)
+	w.Header().Set(HeaderUserID, request.User)
 
 	startTimeText := request.StartTime.Format(time.RFC3339Nano)
 	w.Header().Add(HeaderRequestStartTime, startTimeText)
@@ -240,7 +241,7 @@ func responseHandler(ctx context.Context, s types.Store, w http.ResponseWriter, 
 	response, err := parseResponse(backendID, r)
 	if err != nil {
 		errorMsg := fmt.Sprintf("Failed to read the response body: %q", err.Error())
-		log.Printf(errorMsg)
+		log.Print(errorMsg)
 		http.Error(w, errorMsg, http.StatusBadRequest)
 		return
 	}
@@ -250,7 +251,7 @@ func responseHandler(ctx context.Context, s types.Store, w http.ResponseWriter, 
 	close(notFoundErrs)
 	if len(notFoundErrs) > 0 {
 		notFoundErr := <-notFoundErrs
-		log.Printf(notFoundErr.Error())
+		log.Print(notFoundErr.Error())
 		http.Error(w, notFoundErr.Error(), http.StatusNotFound)
 		return
 	}
@@ -330,6 +331,8 @@ func proxyHandler(ctx context.Context, s types.Store, requestID string, w http.R
 			return
 		}
 	}
+
+	utils.SanitizeClientHeaders(r)
 
 	// Note that App Engine has a safety limit on request sizes of 32MB
 	// (see https://cloud.google.com/appengine/quotas#Requests), so

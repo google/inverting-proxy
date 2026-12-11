@@ -19,6 +19,9 @@ package websockets
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -30,14 +33,16 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"text/template"
 	"time"
 
 	"github.com/google/inverting-proxy/agent/metrics"
+	"github.com/google/inverting-proxy/agent/utils"
 )
 
 const (
+	sessionIDBytes = 16
+
 	contentTypeHeader = "Content-Type"
 	shimTemplate      = `
 <!--START_WEBSOCKET_SHIM-->
@@ -321,9 +326,67 @@ func (c *connectionErrorHandler) ReportError(err error) {
 	}
 }
 
+func generateSessionID() (string, error) {
+	var raw [sessionIDBytes]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw[:]), nil
+}
+
+func storeConnection(connections *sync.Map, conn *Connection, idGen func() (string, error)) (string, error) {
+	sessionID, err := idGen()
+	if err != nil {
+		return "", fmt.Errorf("generating shim session ID: %v", err)
+	}
+	if sessionID == "" {
+		return "", fmt.Errorf("generated empty shim session ID")
+	}
+	if _, loaded := connections.LoadOrStore(sessionID, conn); loaded {
+		return "", fmt.Errorf("shim session ID collision")
+	}
+	return sessionID, nil
+}
+
+func callerOwner(r *http.Request) string {
+	userID, ok := utils.UserIDFromContext(r.Context())
+	if !ok {
+		return ""
+	}
+	return utils.NormalizeOwner(userID)
+}
+
+func (conn *Connection) isOwnedBy(caller string) bool {
+	return subtle.ConstantTimeCompare([]byte(conn.owner), []byte(caller)) == 1
+}
+
+func loadOwnedConn(connections *sync.Map, metricHandler *metrics.MetricHandler, w http.ResponseWriter, sessionID, caller, action string) (*Connection, bool) {
+	c, ok := connections.Load(sessionID)
+	if !ok {
+		statusCode := http.StatusBadRequest
+		http.Error(w, fmt.Sprintf("unknown shim session ID: %q", sessionID), statusCode)
+		metricHandler.WriteResponseCodeMetric(statusCode)
+		return nil, false
+	}
+	conn, ok := c.(*Connection)
+	if !ok {
+		statusCode := http.StatusInternalServerError
+		http.Error(w, "internal error reading a shim session", statusCode)
+		metricHandler.WriteResponseCodeMetric(statusCode)
+		return nil, false
+	}
+	if !conn.isOwnedBy(caller) {
+		log.Printf("Rejected unauthorized websocket shim %s request for session %q", action, sessionID)
+		statusCode := http.StatusForbidden
+		http.Error(w, "forbidden", statusCode)
+		metricHandler.WriteResponseCodeMetric(statusCode)
+		return nil, false
+	}
+	return conn, true
+}
+
 func createShimChannel(ctx context.Context, host, shimPath string, rewriteHost bool, openWebsocketWrapper func(http.Handler, *metrics.MetricHandler) http.Handler, enableWebsocketInjection bool, metricHandler *metrics.MetricHandler, timeout time.Duration) http.Handler {
 	var connections sync.Map
-	var sessionCount uint64
 
 	// Background goroutine to clean up inactive websocket shim connections.
 	go func() {
@@ -338,9 +401,10 @@ func createShimChannel(ctx context.Context, host, shimPath string, rewriteHost b
 					sessionID := key.(string)
 					conn := value.(*Connection)
 					if time.Since(conn.lastActivity()) > timeout {
-						log.Printf("Closing inactive websocket shim session %q after timeout", sessionID)
-						conn.Close()
-						connections.Delete(sessionID)
+						if _, loaded := connections.LoadAndDelete(sessionID); loaded {
+							log.Printf("Closing inactive websocket shim session %q after timeout", sessionID)
+							conn.Close()
+						}
 					}
 					return true // Continue iteration
 				})
@@ -351,7 +415,6 @@ func createShimChannel(ctx context.Context, host, shimPath string, rewriteHost b
 	mux := http.NewServeMux()
 	errorHandler := &connectionErrorHandler{}
 	openWebsocketHandler := openWebsocketWrapper(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sessionID := fmt.Sprintf("%d", atomic.AddUint64(&sessionCount, 1))
 		targetURL := *(r.URL)
 		targetURL.Scheme = "ws"
 		targetURL.Host = host
@@ -366,8 +429,7 @@ func createShimChannel(ctx context.Context, host, shimPath string, rewriteHost b
 			metricHandler.WriteResponseCodeMetric(statusCode)
 			return
 		}
-		connections.Store(sessionID, conn)
-		log.Printf("Websocket connection to the server %q established for session: %v\n", targetURL.String(), sessionID)
+		conn.owner = callerOwner(r)
 		vh := r.Header.Get("X-Websocket-Shim-Version")
 		if vh != "" {
 			v, err := strconv.ParseInt(vh, 10, 64)
@@ -375,6 +437,16 @@ func createShimChannel(ctx context.Context, host, shimPath string, rewriteHost b
 				conn.protocolVersion = int(v)
 			}
 		}
+		sessionID, err := storeConnection(&connections, conn, generateSessionID)
+		if err != nil {
+			conn.Close()
+			log.Printf("Failed to allocate websocket shim session ID for %q: %v\n", targetURL.String(), err)
+			statusCode := http.StatusInternalServerError
+			http.Error(w, "internal error opening a shim connection", statusCode)
+			metricHandler.WriteResponseCodeMetric(statusCode)
+			return
+		}
+		log.Printf("Websocket connection to the server %q established for session: %v\n", targetURL.String(), sessionID)
 		resp := &sessionMessage{
 			ID:          sessionID,
 			Message:     targetURL.String(),
@@ -383,6 +455,9 @@ func createShimChannel(ctx context.Context, host, shimPath string, rewriteHost b
 		}
 		respBytes, err := json.Marshal(resp)
 		if err != nil {
+			if _, loaded := connections.LoadAndDelete(sessionID); loaded {
+				conn.Close()
+			}
 			log.Printf("Failed to serialize the response to a websocket open request: %v", err)
 			statusCode := http.StatusInternalServerError
 			http.Error(w, fmt.Sprintf("internal error opening a shim connection: %v", err), statusCode)
@@ -428,22 +503,13 @@ func createShimChannel(ctx context.Context, host, shimPath string, rewriteHost b
 			metricHandler.WriteResponseCodeMetric(statusCode)
 			return
 		}
-		c, ok := connections.Load(msg.ID)
+		conn, ok := loadOwnedConn(&connections, metricHandler, w, msg.ID, callerOwner(r), "close")
 		if !ok {
-			statusCode := http.StatusBadRequest
-			http.Error(w, fmt.Sprintf("unknown shim session ID: %q", msg.ID), statusCode)
-			metricHandler.WriteResponseCodeMetric(statusCode)
 			return
 		}
-		conn, ok := c.(*Connection)
-		if !ok {
-			statusCode := http.StatusInternalServerError
-			http.Error(w, "internal error reading a shim session", statusCode)
-			metricHandler.WriteResponseCodeMetric(statusCode)
-			return
+		if _, loaded := connections.LoadAndDelete(msg.ID); loaded {
+			conn.Close()
 		}
-		connections.Delete(msg.ID)
-		conn.Close()
 		statusCode := http.StatusOK
 		w.WriteHeader(statusCode)
 		w.Write([]byte("ok"))
@@ -464,8 +530,17 @@ func createShimChannel(ctx context.Context, host, shimPath string, rewriteHost b
 			metricHandler.WriteResponseCodeMetric(statusCode)
 			return
 		}
+		caller := callerOwner(r)
+		conns := make([]*Connection, len(msgs))
+		for i, msg := range msgs {
+			conn, ok := loadOwnedConn(&connections, metricHandler, w, msg.ID, caller, "data")
+			if !ok {
+				return
+			}
+			conns[i] = conn
+		}
 		var injectedHeaders map[string]string
-		if enableWebsocketInjection {
+		if enableWebsocketInjection && len(msgs) > 0 {
 			injectedHeaders = map[string]string{}
 			for key, value := range r.Header {
 				if len(value) > 0 {
@@ -477,22 +552,8 @@ func createShimChannel(ctx context.Context, host, shimPath string, rewriteHost b
 				}
 			}
 		}
-		for _, msg := range msgs {
-			c, ok := connections.Load(msg.ID)
-			if !ok {
-				statusCode := http.StatusBadRequest
-				http.Error(w, fmt.Sprintf("unknown shim session ID: %q", msg.ID), statusCode)
-				metricHandler.WriteResponseCodeMetric(statusCode)
-				return
-			}
-			conn, ok := c.(*Connection)
-			if !ok {
-				statusCode := http.StatusInternalServerError
-				http.Error(w, "internal error reading a shim session", statusCode)
-				metricHandler.WriteResponseCodeMetric(statusCode)
-				return
-			}
-			if err := conn.SendClientMessage(msg.Message, enableWebsocketInjection, injectedHeaders); err != nil {
+		for i, msg := range msgs {
+			if err := conns[i].SendClientMessage(msg.Message, enableWebsocketInjection, injectedHeaders); err != nil {
 				statusCode := http.StatusBadRequest
 				errorMessage := fmt.Sprintf("attempt to send data on a closed session: %q", msg.ID)
 				if closureReason := errorHandler.Error(); closureReason != nil {
@@ -523,18 +584,8 @@ func createShimChannel(ctx context.Context, host, shimPath string, rewriteHost b
 			metricHandler.WriteResponseCodeMetric(statusCode)
 			return
 		}
-		c, ok := connections.Load(msg.ID)
+		conn, ok := loadOwnedConn(&connections, metricHandler, w, msg.ID, callerOwner(r), "poll")
 		if !ok {
-			statusCode := http.StatusBadRequest
-			http.Error(w, fmt.Sprintf("unknown shim session ID: %q", msg.ID), statusCode)
-			metricHandler.WriteResponseCodeMetric(statusCode)
-			return
-		}
-		conn, ok := c.(*Connection)
-		if !ok {
-			statusCode := http.StatusInternalServerError
-			http.Error(w, "internal error reading a shim session", statusCode)
-			metricHandler.WriteResponseCodeMetric(statusCode)
 			return
 		}
 		serverMsgs, err := conn.ReadServerMessages(min(20*time.Second, timeout/2))
@@ -546,7 +597,9 @@ func createShimChannel(ctx context.Context, host, shimPath string, rewriteHost b
 			}
 			http.Error(w, errorMessage, statusCode)
 			metricHandler.WriteResponseCodeMetric(statusCode)
-			connections.Delete(msg.ID)
+			if _, loaded := connections.LoadAndDelete(msg.ID); loaded {
+				conn.Close()
+			}
 			return
 		} else if serverMsgs == nil {
 			statusCode := http.StatusRequestTimeout
@@ -573,6 +626,9 @@ func createShimChannel(ctx context.Context, host, shimPath string, rewriteHost b
 // openWebsocketWrapper is a http.Handler wrapper function that is invoked on websocket open requests after the original
 // targetURL of the request is restored. It must call the wrapped http.Handler with which it is created after it
 // is finished processing the request.
+//
+// Callers that enforce per-user shim session isolation should attach the proxy-reported user identity
+// to each request context via utils.ContextWithUserID.
 func Proxy(ctx context.Context, wrapped http.Handler, host, shimPath string, rewriteHost, enableWebsocketInjection bool, openWebsocketWrapper func(wrapped http.Handler, metricHandler *metrics.MetricHandler) http.Handler, metricHandler *metrics.MetricHandler, timeout time.Duration) (http.Handler, error) {
 	mux := http.NewServeMux()
 	if shimPath != "" {
