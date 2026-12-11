@@ -68,6 +68,7 @@ type Connection struct {
 	serverMessages   chan *message
 	protocolVersion  int
 	subprotocol      string
+	owner            string
 	mu               sync.Mutex
 	lastActivityTime time.Time
 }
