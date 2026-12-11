@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package main
+package utils
 
 import (
 	"bufio"
@@ -25,7 +25,7 @@ import (
 	"testing"
 )
 
-func TestAppSanitizeClientHeaders(t *testing.T) {
+func TestSanitizeClientHeaders(t *testing.T) {
 	tests := []struct {
 		name        string
 		rawRequest  string
@@ -93,7 +93,7 @@ func TestAppSanitizeClientHeaders(t *testing.T) {
 			}
 			defer req.Body.Close()
 
-			sanitizeClientHeaders(req)
+			SanitizeClientHeaders(req)
 
 			var buf bytes.Buffer
 			if err := req.Write(&buf); err != nil {
@@ -121,13 +121,13 @@ func TestAppSanitizeClientHeaders(t *testing.T) {
 			if got := reparsed.Header.Get("X-Drop"); got != "" {
 				t.Errorf("reparsed X-Drop = %q, want empty", got)
 			}
-			if got := reparsed.Header.Get("Connection"); got != tc.wantConn {
+			if got := reparsed.Header.Get(HeaderConnection); got != tc.wantConn {
 				t.Errorf("reparsed Connection = %q, want %q", got, tc.wantConn)
 			}
-			if got := reparsed.Header.Get("Upgrade"); got != tc.wantUpgrade {
+			if got := reparsed.Header.Get(HeaderUpgrade); got != tc.wantUpgrade {
 				t.Errorf("reparsed Upgrade = %q, want %q", got, tc.wantUpgrade)
 			}
-			if got := reparsed.Header.Get("TE"); got != tc.wantTE {
+			if got := reparsed.Header.Get(HeaderTE); got != tc.wantTE {
 				t.Errorf("reparsed TE = %q, want %q", got, tc.wantTE)
 			}
 			if len(reparsed.Trailer) != 0 {
@@ -135,23 +135,43 @@ func TestAppSanitizeClientHeaders(t *testing.T) {
 			}
 		})
 	}
+}
 
-	t.Run("strips_literal_trailer_header_in_map", func(t *testing.T) {
-		req := &http.Request{
-			Method: http.MethodPost,
-			Header: http.Header{
-				"Trailer": []string{HeaderUserID},
-			},
-			Trailer: http.Header{
-				HeaderUserID: nil,
-			},
+func TestSanitizeClientHeadersCaseInsensitiveKeys(t *testing.T) {
+	req := &http.Request{
+		Method: http.MethodPost,
+		Header: http.Header{
+			"connection":                []string{"Upgrade, X-Drop-Me"},
+			"CONNECTION":                []string{"X-Also-Drop"},
+			"upgrade":                   []string{"websocket"},
+			"x-drop-me":                 []string{"gone"},
+			"X-ALSO-DROP":               []string{"gone-too"},
+			"x-inverting-proxy-user-id": []string{"spoof@example.com"},
+			"trailer":                   []string{HeaderUserID},
+			"x-custom":                  []string{"keep"},
+		},
+		Trailer: http.Header{
+			HeaderUserID: nil,
+		},
+	}
+
+	SanitizeClientHeaders(req)
+
+	for _, forbidden := range []string{"connection", "CONNECTION", "x-drop-me", "X-ALSO-DROP", "x-inverting-proxy-user-id", "trailer"} {
+		if _, ok := req.Header[forbidden]; ok {
+			t.Errorf("req.Header still contains forbidden key %q: %v", forbidden, req.Header)
 		}
-		sanitizeClientHeaders(req)
-		if got := req.Header.Values("Trailer"); len(got) != 0 {
-			t.Errorf("req.Header.Values(\"Trailer\") = %v, want empty", got)
-		}
-		if req.Trailer != nil {
-			t.Errorf("req.Trailer = %v, want nil", req.Trailer)
-		}
-	})
+	}
+	if got := req.Header.Get(HeaderConnection); got != HeaderUpgrade {
+		t.Errorf("req.Header.Get(Connection) = %q, want %q", got, HeaderUpgrade)
+	}
+	if got := req.Header["upgrade"]; len(got) != 1 || got[0] != "websocket" {
+		t.Errorf("req.Header[\"upgrade\"] = %v, want [websocket]", got)
+	}
+	if got := req.Header["x-custom"]; len(got) != 1 || got[0] != "keep" {
+		t.Errorf("req.Header[\"x-custom\"] = %v, want [keep]", got)
+	}
+	if req.Trailer != nil {
+		t.Errorf("req.Trailer = %v, want nil", req.Trailer)
+	}
 }

@@ -104,3 +104,40 @@ func TestServerStripsUserIDConnectionAndTrailers(t *testing.T) {
 	p.ServeHTTP(httptest.NewRecorder(), agentRespReq)
 	<-clientDone
 }
+
+func TestCopyWebsocketOpenHeaders(t *testing.T) {
+	src := http.Header{
+		"connection":                []string{"Upgrade, X-Drop-Me"},
+		"upgrade":                   []string{"websocket"},
+		"x-drop-me":                 []string{"gone"},
+		"x-inverting-proxy-user-id": []string{"spoof@example.com"},
+		"X-Custom":                  []string{"keep-me"},
+		"Origin":                    []string{"https://evil.example"},
+	}
+	dst := make(http.Header)
+
+	copyWebsocketOpenHeaders(dst, src)
+
+	if got := dst.Values(utils.HeaderUserID); len(got) != 0 {
+		t.Errorf("dst %s = %v, want empty", utils.HeaderUserID, got)
+	}
+	if got := dst.Get("X-Drop-Me"); got != "" {
+		t.Errorf("dst X-Drop-Me = %q, want empty", got)
+	}
+	if got := dst.Get(utils.HeaderConnection); got != "" {
+		t.Errorf("dst Connection = %q, want empty", got)
+	}
+	if got := dst.Get(utils.HeaderUpgrade); got != "" {
+		t.Errorf("dst Upgrade = %q, want empty", got)
+	}
+	if got := dst.Get("X-Custom"); got != "keep-me" {
+		t.Errorf("dst X-Custom = %q, want %q", got, "keep-me")
+	}
+	if got := dst.Get(utils.HeaderOrigin); got != "" {
+		t.Errorf("dst Origin = %q, want empty", got)
+	}
+	// Ensure src headers remain intact for websocket.Accept.
+	if got := src["upgrade"]; len(got) != 1 || got[0] != "websocket" {
+		t.Errorf("src[\"upgrade\"] = %v, want [websocket]", got)
+	}
+}

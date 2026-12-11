@@ -721,37 +721,3 @@ func TestProcessOneRequestUserIDHeaderEndToEnd(t *testing.T) {
 		})
 	}
 }
-
-func TestSanitizeClientHeadersPreservesTETrailers(t *testing.T) {
-	raw := "GET /grpc HTTP/1.1\r\n" +
-		"Host: example.com\r\n" +
-		"Connection: TE, X-Inverting-Proxy-User-ID, X-Drop-Me\r\n" +
-		"TE: trailers\r\n" +
-		"X-Drop-Me: gone\r\n" +
-		"X-Inverting-Proxy-User-ID: client@example.com\r\n" +
-		"X-Custom: keep\r\n" +
-		"\r\n"
-	req, err := http.ReadRequest(bufio.NewReader(strings.NewReader(raw)))
-	if err != nil {
-		t.Fatalf("http.ReadRequest() failed: %v", err)
-	}
-	defer req.Body.Close()
-
-	sanitizeClientHeaders(req)
-
-	if got := req.Header.Get("TE"); got != "trailers" {
-		t.Errorf("req.Header.Get(TE) = %q, want %q", got, "trailers")
-	}
-	if got := req.Header.Values(utils.HeaderUserID); len(got) != 0 {
-		t.Errorf("req.Header.Values(%s) = %v, want empty", utils.HeaderUserID, got)
-	}
-	if got := req.Header.Get("X-Drop-Me"); got != "" {
-		t.Errorf("req.Header.Get(X-Drop-Me) = %q, want empty", got)
-	}
-	if got := req.Header.Get("Connection"); got != "" {
-		t.Errorf("req.Header.Get(Connection) = %q, want empty", got)
-	}
-	if got := req.Header.Get("X-Custom"); got != "keep" {
-		t.Errorf("req.Header.Get(X-Custom) = %q, want %q", got, "keep")
-	}
-}

@@ -32,11 +32,11 @@ import (
 	"io/ioutil"
 	"log"
 	"net/http"
-	"net/textproto"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/google/inverting-proxy/agent/utils"
 	"github.com/google/inverting-proxy/app/cache"
 	"github.com/google/inverting-proxy/app/store"
 	"github.com/google/inverting-proxy/app/types"
@@ -308,40 +308,6 @@ func readCachedResponse(ctx context.Context, cacheKey string, r *http.Request) (
 	return http.ReadResponse(responseReader, r)
 }
 
-// sanitizeClientHeaders strips client-nominated Connection hop-by-hop headers
-// (preserving Connection: Upgrade when Upgrade is present and preserving TE
-// so ReverseProxy can retain TE: trailers), client-supplied
-// X-Inverting-Proxy-User-ID headers, and chunked request trailers before
-// serializing a request with r.Write. Setting Trailer to nil is required
-// because net/http's transferWriter aliases r.Trailer, so deleting a key leaves
-// the underlying map populated when draining a chunked body reads wire trailers.
-func sanitizeClientHeaders(req *http.Request) {
-	keepUpgrade := false
-	for _, f := range req.Header.Values("Connection") {
-		for _, sf := range strings.Split(f, ",") {
-			sf = textproto.TrimString(sf)
-			if sf == "" {
-				continue
-			}
-			if strings.EqualFold(sf, "upgrade") {
-				keepUpgrade = true
-				continue
-			}
-			if strings.EqualFold(sf, "te") {
-				continue
-			}
-			req.Header.Del(sf)
-		}
-	}
-	req.Header.Del("Connection")
-	if keepUpgrade && req.Header.Get("Upgrade") != "" {
-		req.Header.Set("Connection", "Upgrade")
-	}
-	req.Header.Del(HeaderUserID)
-	req.Header.Del("Trailer")
-	req.Trailer = nil
-}
-
 func proxyHandler(ctx context.Context, s types.Store, requestID string, w http.ResponseWriter, r *http.Request) {
 	currentUser := user.Current(ctx)
 	if currentUser == nil {
@@ -366,7 +332,7 @@ func proxyHandler(ctx context.Context, s types.Store, requestID string, w http.R
 		}
 	}
 
-	sanitizeClientHeaders(r)
+	utils.SanitizeClientHeaders(r)
 
 	// Note that App Engine has a safety limit on request sizes of 32MB
 	// (see https://cloud.google.com/appengine/quotas#Requests), so
