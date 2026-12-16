@@ -43,6 +43,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/google/inverting-proxy/agent/utils"
+	"golang.org/x/net/http/httpguts"
 )
 
 var (
@@ -71,7 +72,7 @@ type proxy struct {
 	requestIDs    chan string
 	randGenerator *rand.Rand
 
-	// protects the map below
+	// protects randGenerator and requests
 	sync.Mutex
 	requests map[string]*pendingRequest
 }
@@ -91,20 +92,15 @@ type sessionMessage struct {
 	Subprotocol string      `json:"s,omitempty"`
 }
 
-type messageData struct {
-	data []byte
-	mt   websocket.MessageType
-}
-
 type wsSessionHelper struct {
 	sessionInfo sessionMessage
 	writeChan   chan []byte
-	readChan    chan []messageData
+	readChan    chan sessionMessage
 }
 
 func newWsSessionHelper() *wsSessionHelper {
 	return &wsSessionHelper{
-		readChan:  make(chan []messageData),
+		readChan:  make(chan sessionMessage),
 		writeChan: make(chan []byte, bufSize),
 	}
 }
@@ -217,6 +213,8 @@ func (p *proxy) handleAgentRequest(w http.ResponseWriter, r *http.Request, backe
 }
 
 func (p *proxy) newID() string {
+	p.Lock()
+	defer p.Unlock()
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%d", p.randGenerator.Int63())))
 	return fmt.Sprintf("%x", sum)
 }
@@ -247,13 +245,17 @@ func websocketShimResponseHandlerOpen(resp *http.Response, ws *wsSessionHelper) 
 	return nil
 }
 
-func websocketShimResponseHandlerPoll(resp *http.Response, ws *wsSessionHelper) error {
+func websocketShimResponseHandlerPoll(ctx context.Context, resp *http.Response, ws *wsSessionHelper) error {
 	p, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return fmt.Errorf("failed to read response from agent: %v", err)
 	}
-	ws.writeChan <- p
-	return nil
+	select {
+	case ws.writeChan <- p:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // if the request is a normal HTTP request and not related to the websocket shim, nil value
@@ -305,7 +307,7 @@ func (p *proxy) handleFrontendRequest(w http.ResponseWriter, r *http.Request, ws
 			case shimPath + "/open":
 				return websocketShimResponseHandlerOpen(resp, ws)
 			case shimPath + "/poll":
-				return websocketShimResponseHandlerPoll(resp, ws)
+				return websocketShimResponseHandlerPoll(r.Context(), resp, ws)
 			}
 			return nil
 		}
@@ -406,11 +408,12 @@ func (p *proxy) handleWebsocketRequest(w http.ResponseWriter, r *http.Request) e
 		return err
 	}
 
-	background := context.Background()
-	ctx, ctxCancel := context.WithCancel(background)
+	ctx, ctxCancel := context.WithCancel(r.Context())
 
 	// websocket: shimPath/close
 	defer func() {
+		ctxCancel()
+		conn.CloseNow()
 		buf, err := json.Marshal(sessionMessage{
 			ID: ws.sessionInfo.ID,
 		})
@@ -425,34 +428,33 @@ func (p *proxy) handleWebsocketRequest(w http.ResponseWriter, r *http.Request) e
 			return
 		}
 		p.handleFrontendRequest(nil, req, ws)
-		ctxCancel()
-		conn.CloseNow()
 	}()
 
 	if setReadLimit != 0 {
 		conn.SetReadLimit(int64(setReadLimit))
 	}
 
-	// goroutine to read client messages
+	// Each element of the shim data array is a distinct WebSocket message.
+	// Read the whole message before forwarding it, including empty messages.
 	go func() {
+		defer close(ws.readChan)
 		for {
-			mt, ior, err := conn.Reader(ctx)
+			mt, data, err := conn.Read(ctx)
 			if err != nil {
-				log.Printf("Failed to create websocket reader: %v", err)
+				log.Printf("Failed to read websocket message: %v", err)
 				return
 			}
-			var bufArray []messageData
-			for {
-				buf := make([]byte, bufSize)
-				bytesRead, err := ior.Read(buf)
-				if bytesRead > 0 {
-					bufArray = append(bufArray, messageData{buf[:bytesRead], mt})
-				}
-				if err != nil {
-					break
-				}
+			msg := ws.sessionInfo
+			if mt == websocket.MessageText {
+				msg.Message = string(data)
+			} else {
+				msg.Message = [][]byte{data}
 			}
-			ws.readChan <- bufArray
+			select {
+			case ws.readChan <- msg:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}()
 
@@ -473,9 +475,11 @@ func (p *proxy) handleWebsocketRequest(w http.ResponseWriter, r *http.Request) e
 				log.Printf("Failed to create a new poll request: %v", err)
 				return
 			}
-			err = p.handleFrontendRequest(nil, req, ws)
+			err = p.handleFrontendRequest(nil, req.WithContext(ctx), ws)
 			if err != nil {
-				log.Print(err)
+				if ctx.Err() == nil {
+					log.Print(err)
+				}
 				return
 			}
 		}
@@ -486,27 +490,11 @@ func (p *proxy) handleWebsocketRequest(w http.ResponseWriter, r *http.Request) e
 		select {
 		case <-ctx.Done():
 			return errors.New("context closed")
-		case msg := <-ws.readChan:
-			var payload []sessionMessage
-			for _, md := range msg {
-				if md.mt == websocket.MessageText {
-					payload = append(payload, sessionMessage{
-						ID:          ws.sessionInfo.ID,
-						Version:     ws.sessionInfo.Version,
-						Message:     string(md.data),
-						Subprotocol: ws.sessionInfo.Subprotocol,
-					})
-				} else {
-					payload = append(payload, sessionMessage{
-						ID:          ws.sessionInfo.ID,
-						Version:     ws.sessionInfo.Version,
-						Message:     []interface{}{md.data},
-						Subprotocol: ws.sessionInfo.Subprotocol,
-					})
-				}
+		case msg, ok := <-ws.readChan:
+			if !ok {
+				return nil
 			}
-
-			buf, err := json.Marshal(payload)
+			buf, err := json.Marshal([]sessionMessage{msg})
 			if err != nil {
 				return fmt.Errorf("failed to encoded data in JSON format: %v", err)
 			}
@@ -556,13 +544,18 @@ func (p *proxy) handleWebsocketRequest(w http.ResponseWriter, r *http.Request) e
 	}
 }
 
+func isWebsocketUpgrade(h http.Header) bool {
+	return httpguts.HeaderValuesContainsToken(h.Values("Connection"), "upgrade") &&
+		httpguts.HeaderValuesContainsToken(h.Values("Upgrade"), "websocket")
+}
+
 func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if backendID := r.Header.Get(utils.HeaderBackendID); backendID != "" {
 		p.handleAgentRequest(w, r, backendID)
 		return
 	}
 
-	if shimPath != "" && strings.ToLower(r.Header.Get("Connection")) == "upgrade" && strings.ToLower(r.Header.Get("Upgrade")) == "websocket" {
+	if shimPath != "" && isWebsocketUpgrade(r.Header) {
 		err := p.handleWebsocketRequest(w, r)
 		if err != nil {
 			log.Print(err)
@@ -579,7 +572,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func main() {
 	flag.IntVar(&port, "port", 0, "Port on which to listen")
 	flag.IntVar(&setReadLimit, "ws-read-limit", -1, "websocket read limit from client in bytes")
-	flag.IntVar(&bufSize, "ws-buffer-size", 1024*4, "websocket buffer size for writes")
+	flag.IntVar(&bufSize, "ws-buffer-size", 1024*4, "number of pending websocket poll responses to buffer for client writes")
 	flag.StringVar(&shimPath, "shim-path", "", "Path under which to handle websocket shim requests")
 
 	flag.Parse()

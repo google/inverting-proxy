@@ -19,12 +19,16 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/coder/websocket"
 	"github.com/google/inverting-proxy/agent/utils"
 )
 
@@ -139,5 +143,156 @@ func TestCopyWebsocketOpenHeaders(t *testing.T) {
 	// Ensure src headers remain intact for websocket.Accept.
 	if got := src["upgrade"]; len(got) != 1 || got[0] != "websocket" {
 		t.Errorf("src[\"upgrade\"] = %v, want [websocket]", got)
+	}
+}
+
+// serveShimRequests stands in for the agent and captures each /data request.
+// Leave /poll pending to exercise cancellation when the client disconnects.
+func serveShimRequests(ctx context.Context, t *testing.T, p *proxy, data chan<- []byte) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case id := <-p.requestIDs:
+			p.Lock()
+			pending := p.requests[id]
+			p.Unlock()
+			if pending == nil {
+				continue
+			}
+			var body string
+			switch pending.req.URL.Path {
+			case "/shim/open":
+				body = `{"id":"session","v":1,"s":"chat"}`
+			case "/shim/poll":
+				continue
+			case "/shim/data":
+				b, err := io.ReadAll(pending.req.Body)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				select {
+				case data <- b:
+				case <-ctx.Done():
+					return
+				}
+			case "/shim/close":
+			default:
+				t.Errorf("unexpected request: %s", pending.req.URL.Path)
+			}
+			select {
+			case pending.respChan <- &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+}
+
+func TestWebsocketClientMessages(t *testing.T) {
+	oldPath, oldSize, oldLimit := shimPath, bufSize, setReadLimit
+	shimPath, bufSize, setReadLimit = "/shim", 4096, 16384
+	defer func() { shimPath, bufSize, setReadLimit = oldPath, oldSize, oldLimit }()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	p := newProxy()
+	done := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		// Simulate a client that sends more than one Connection token.
+		r.Header.Set("Connection", "keep-alive, Upgrade")
+		p.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+
+	data := make(chan []byte)
+	go serveShimRequests(ctx, t, p, data)
+
+	conn, _, err := websocket.Dial(ctx, server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseNow()
+	for _, tc := range []struct {
+		kind    websocket.MessageType
+		payload []byte
+	}{
+		{websocket.MessageText, []byte(strings.Repeat("x", 4095) + "€" + strings.Repeat("y", 6000))},
+		{websocket.MessageBinary, bytes.Repeat([]byte{0, 255}, 8192)},
+		{websocket.MessageText, nil},
+		{websocket.MessageBinary, nil},
+	} {
+		// Split the text across WebSocket frames inside a UTF-8 sequence.
+		if tc.kind == websocket.MessageText && len(tc.payload) > bufSize {
+			w, err := conn.Writer(ctx, tc.kind)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, part := range [][]byte{tc.payload[:bufSize], tc.payload[bufSize:]} {
+				if _, err := w.Write(part); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := conn.Write(ctx, tc.kind, tc.payload); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case b := <-data:
+			var msgs []sessionMessage
+			if err := json.Unmarshal(b, &msgs); err != nil {
+				t.Fatal(err)
+			}
+			if len(msgs) != 1 {
+				t.Errorf("%v (%d bytes): got %d shim messages, want 1", tc.kind, len(tc.payload), len(msgs))
+				continue
+			}
+			m := msgs[0]
+			if m.ID != "session" || m.Version != 1 || m.Subprotocol != "chat" {
+				t.Error("session metadata changed")
+			}
+			got, kind, err := parseServerMessage(m.Message)
+			if err != nil || kind != tc.kind || !bytes.Equal(got, tc.payload) {
+				t.Errorf("%v (%d bytes): got %v (%d bytes), err = %v", tc.kind, len(tc.payload), kind, len(got), err)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	// A message over the read limit must not forward even its first chunk.
+	if err := conn.Write(ctx, websocket.MessageBinary, make([]byte, setReadLimit+1)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-data:
+		t.Error("forwarded a partial message after exceeding the read limit")
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
+func TestIsWebsocketUpgrade(t *testing.T) {
+	for _, tc := range []struct {
+		connection, upgrade []string
+		want                bool
+	}{
+		{[]string{"Upgrade"}, []string{"websocket"}, true},
+		{[]string{"keep-alive, Upgrade"}, []string{"WebSocket"}, true},
+		{[]string{"keep-alive", "uPgRaDe"}, []string{"h2c", "websocket"}, true},
+		{[]string{"Upgrade, keep-alive"}, []string{"h2c,\twebsocket"}, true},
+		{[]string{"X-Upgrade"}, []string{"websocket"}, false},
+		{[]string{"Upgrade"}, []string{"websocket-other"}, false},
+		{nil, []string{"websocket"}, false},
+		{[]string{"Upgrade"}, nil, false},
+	} {
+		h := http.Header{"Connection": tc.connection, "Upgrade": tc.upgrade}
+		if got := isWebsocketUpgrade(h); got != tc.want {
+			t.Errorf("isWebsocketUpgrade(%v) = %v, want %v", h, got, tc.want)
+		}
 	}
 }
