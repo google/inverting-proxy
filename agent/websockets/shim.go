@@ -75,7 +75,7 @@ const (
 
     function WebSocketShim(url, protocols) {
       if (!shouldShimWebsockets(url)) {
-        console.log("Not shimming websockets for " + parsedURL.host + " as it does not match the location of " + location.host);
+        console.log("Not shimming websockets for " + new URL(url).host + " as it does not match the location of " + location.host);
         return new window.nativeWebSocket(url, protocols);
       }
 
@@ -95,12 +95,11 @@ const (
           msgs.forEach(function(msg) {
             if (Array.isArray(msg)) {
               if (self.protocolVersion != 0) {
-                for (var i = 0; i < msg.length; i++) {
-                    msg[i] == atob(msg[i]);
-                }
+                var bytes = Uint8Array.from(atob(msg[0]), function(c) { return c.charCodeAt(0); });
+                msg = self.binaryType == 'arraybuffer' ? bytes.buffer : new Blob([bytes]);
+              } else {
+                msg = new Blob(msg);
               }
-              
-              msg = new Blob(msg);
             }
             self.onmessage({ target: self, data: msg });
           });
@@ -169,7 +168,11 @@ const (
             }
             self.convertMessagesAndPush(msgs);
             });
-            reader.readAsText(blob);
+            if (self.protocolVersion != 0) {
+                reader.readAsBinaryString(blob);
+            } else {
+                reader.readAsText(blob);
+            }
             return;
           }
         }
